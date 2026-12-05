@@ -11,6 +11,10 @@ const CONFIG_PATH := "user://pixellab.cfg"
 const CATEGORIES := ["characters", "objects"]
 const MAX_UPLOAD_SIZE := 256
 const THUMB_SIZE := 48
+const SCROLL_DEADZONE := 12.0
+const SCROLL_DECEL := 8.0
+const SCROLL_MIN_VELOCITY := 15.0
+const DOUBLE_TAP_MS := 400
 
 enum NavLevel { FOLDERS, CATEGORIES, ASSETS, STATES, ANIMATIONS }
 
@@ -31,6 +35,16 @@ var _current_category := "characters"
 var _current_asset_group := {}
 var _current_state := {}
 var _skipped_states_level := false
+var _touch_pressed := false
+var _touch_dragging := false
+var _touch_start_pos := Vector2.ZERO
+var _touch_last_y := 0.0
+var _touch_last_msec := 0
+var _touch_press_index := -1
+var _scroll_velocity := 0.0
+var _scroll_decelerating := false
+var _last_tap_index := -1
+var _last_tap_msec := 0
 
 @onready var back_button: Button = %BackButton
 @onready var breadcrumb_label: Label = %Breadcrumb
@@ -55,6 +69,7 @@ var _skipped_states_level := false
 
 
 func _ready() -> void:
+	set_process(false)
 	api = API.new()
 	_load_config()
 	secret_key_edit.secret = true
@@ -64,7 +79,7 @@ func _ready() -> void:
 	more_toggle_button.toggled.connect(func(pressed: bool) -> void: more_row.visible = pressed)
 	back_button.pressed.connect(_on_back_pressed)
 	refresh_button.pressed.connect(_refresh)
-	asset_list.item_selected.connect(_on_asset_item_selected)
+	asset_list.gui_input.connect(_on_asset_list_gui_input)
 	asset_list.item_activated.connect(_on_asset_item_activated)
 	pull_animation_button.pressed.connect(_on_pull_animation_pressed)
 	pull_sheet_button.pressed.connect(_on_pull_sheet_pressed)
@@ -287,7 +302,22 @@ func _refresh() -> void:
 			[_data_by_category["characters"].size(), _data_by_category["objects"].size()])
 
 
+func _reset_touch_scroll(reset_position := false) -> void:
+	_touch_pressed = false
+	_touch_dragging = false
+	_touch_press_index = -1
+	_scroll_velocity = 0.0
+	_scroll_decelerating = false
+	set_process(false)
+	if reset_position:
+		var vbar := asset_list.get_v_scroll_bar()
+		if vbar != null:
+			vbar.value = 0.0
+
+
 func _render_current_level() -> void:
+	_reset_touch_scroll(true)
+	_last_tap_index = -1
 	_list_generation += 1
 	var gen := _list_generation
 	asset_list.clear()
@@ -443,6 +473,8 @@ func _open_state_animations(state_item: Dictionary) -> void:
 	_list_generation += 1
 	var gen := _list_generation
 	asset_list.clear()
+	_reset_touch_scroll(true)
+	_last_tap_index = -1
 	_update_nav_controls()
 	var kind := "character" if _current_category == "characters" else "object"
 	var leaves := Util.extract_animation_leaves(detail, asset_id, kind)
@@ -545,12 +577,108 @@ func _on_asset_item_selected(index: int) -> void:
 						[asset_list.get_item_text(index), int(meta.get("frame_count", 0))])
 
 
+func _process(delta: float) -> void:
+	if not _scroll_decelerating:
+		set_process(false)
+		return
+	var vbar := asset_list.get_v_scroll_bar()
+	if vbar == null or vbar.max_value <= vbar.page:
+		_scroll_decelerating = false
+		_scroll_velocity = 0.0
+		set_process(false)
+		return
+	var max_scroll := maxf(vbar.min_value, vbar.max_value - vbar.page)
+	var prev := vbar.value
+	vbar.value = clampf(vbar.value + _scroll_velocity * delta, vbar.min_value, max_scroll)
+	_scroll_velocity = lerpf(_scroll_velocity, 0.0, minf(1.0, delta * SCROLL_DECEL))
+	if absf(_scroll_velocity) < SCROLL_MIN_VELOCITY or is_equal_approx(vbar.value, prev):
+		_scroll_decelerating = false
+		_scroll_velocity = 0.0
+		set_process(false)
+
+
+func _on_asset_list_gui_input(event: InputEvent) -> void:
+	if event is InputEventScreenTouch or event is InputEventScreenDrag:
+		return
+	if event is InputEventPanGesture:
+		var pan := event as InputEventPanGesture
+		var vbar := asset_list.get_v_scroll_bar()
+		if vbar != null and vbar.max_value > vbar.page:
+			var max_scroll := maxf(vbar.min_value, vbar.max_value - vbar.page)
+			vbar.value = clampf(vbar.value + pan.delta.y * 24.0, vbar.min_value, max_scroll)
+		asset_list.accept_event()
+		return
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index != MOUSE_BUTTON_LEFT:
+			return
+		if mb.pressed:
+			_scroll_decelerating = false
+			_scroll_velocity = 0.0
+			set_process(false)
+			_touch_pressed = true
+			_touch_dragging = false
+			_touch_start_pos = mb.position
+			_touch_last_y = mb.position.y
+			_touch_last_msec = Time.get_ticks_msec()
+			_touch_press_index = asset_list.get_item_at_position(mb.position, true)
+			asset_list.accept_event()
+		else:
+			if not _touch_pressed:
+				return
+			var was_dragging := _touch_dragging
+			var press_idx := _touch_press_index
+			var release_idx := asset_list.get_item_at_position(mb.position, true)
+			_touch_pressed = false
+			_touch_dragging = false
+			_touch_press_index = -1
+			asset_list.accept_event()
+			if was_dragging:
+				if absf(_scroll_velocity) >= SCROLL_MIN_VELOCITY:
+					_scroll_decelerating = true
+					set_process(true)
+				return
+			var tap_idx := release_idx if release_idx >= 0 else press_idx
+			if tap_idx >= 0 and tap_idx < asset_list.item_count and not asset_list.is_item_disabled(tap_idx):
+				asset_list.select(tap_idx)
+				var now := Time.get_ticks_msec()
+				if _nav_level == NavLevel.ANIMATIONS and tap_idx == _last_tap_index and (now - _last_tap_msec) <= DOUBLE_TAP_MS:
+					_last_tap_index = -1
+					await _on_pull_animation_pressed()
+				else:
+					_last_tap_index = tap_idx
+					_last_tap_msec = now
+					await _on_asset_item_selected(tap_idx)
+		return
+	if event is InputEventMouseMotion:
+		var mm := event as InputEventMouseMotion
+		if not _touch_pressed:
+			return
+		if not _touch_dragging and mm.position.distance_to(_touch_start_pos) >= SCROLL_DEADZONE:
+			_touch_dragging = true
+		if _touch_dragging:
+			var now := Time.get_ticks_msec()
+			var dy := mm.position.y - _touch_last_y
+			var dt := maxf((now - _touch_last_msec) / 1000.0, 0.008)
+			var vbar := asset_list.get_v_scroll_bar()
+			if vbar != null and vbar.max_value > vbar.page:
+				var max_scroll := maxf(vbar.min_value, vbar.max_value - vbar.page)
+				vbar.value = clampf(vbar.value - dy, vbar.min_value, max_scroll)
+			_scroll_velocity = -dy / dt
+			_touch_last_y = mm.position.y
+			_touch_last_msec = now
+			asset_list.accept_event()
+
+
 func _on_asset_item_activated(index: int) -> void:
-	if _busy or _nav_level != NavLevel.ANIMATIONS:
+	if _busy:
 		return
 	var meta: Variant = asset_list.get_item_metadata(index)
-	if meta is Dictionary and str(meta.get("kind", "")) in ["animation", "rotations"]:
+	if _nav_level == NavLevel.ANIMATIONS and meta is Dictionary \
+			and str(meta.get("kind", "")) in ["animation", "rotations"]:
 		await _on_pull_animation_pressed()
+	else:
+		await _on_asset_item_selected(index)
 
 
 func _fetch_thumbnail(gen: int, idx: int, url: String) -> void:
