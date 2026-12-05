@@ -1,7 +1,7 @@
 extends AcceptDialog
-## PixelLab asset browser — browse your pixellab.ai library, pull assets as
-## tagged Aseprite projects (or flat spritesheet layers), and save edits back
-## to the exact cloud animation they came from.
+## PixelLab asset browser — hierarchical drill-down across folders, categories,
+## assets, states, and per-animation directions; pulls native-dimension PNG
+## frames into Pixelorama projects or sheet layers, and saves edits back.
 
 const API := preload("res://src/Extensions/PixelLabAssets/PixelLabAPI.gd")
 const Util := preload("res://src/Extensions/PixelLabAssets/PixelLabUtil.gd")
@@ -12,25 +12,44 @@ const CATEGORIES := ["characters", "objects"]
 const MAX_UPLOAD_SIZE := 256
 const THUMB_SIZE := 48
 
+enum NavLevel { FOLDERS, CATEGORIES, ASSETS, STATES, ANIMATIONS }
+
 var api: RefCounted
 var _busy := false
 var _list_generation := 0
 var _thumbnails_pending := 0
 var _selected_tag := ""
 var _state_name_cache := {}  # asset id -> state name (session lifetime)
+var _detail_cache := {}  # "<category>:<id>" -> detail Dictionary
+var _data_by_category := {"characters": [], "objects": []}
+var _totals_by_category := {"characters": 0, "objects": 0}
+var _has_folders := false
+var _nav_level: NavLevel = NavLevel.CATEGORIES
+var _current_folder := "__all__"
+var _current_folder_label := ""
+var _current_category := "characters"
+var _current_asset_group := {}
+var _current_state := {}
+var _skipped_states_level := false
 
+@onready var back_button: Button = %BackButton
+@onready var breadcrumb_label: Label = %Breadcrumb
+@onready var refresh_button: Button = %Refresh
+@onready var key_toggle_button: Button = %KeyToggle
+@onready var key_row: HBoxContainer = %KeyRow
 @onready var secret_key_edit: LineEdit = %SecretKey
 @onready var save_key_button: Button = %SaveKey
-@onready var category_option: OptionButton = %Category
-@onready var refresh_button: Button = %Refresh
 @onready var asset_list: ItemList = %Assets
 @onready var status_label: Label = %Status
-@onready var pull_aseprite_button: Button = %PullAseprite
+@onready var action_row: HBoxContainer = %ActionRow
+@onready var pull_animation_button: Button = %PullAnimation
 @onready var pull_sheet_button: Button = %PullSheet
 @onready var save_tag_option: OptionButton = %SaveTag
 @onready var save_back_button: Button = %SaveBack
-@onready var save_all_button: Button = %SaveAll
 @onready var undo_button: Button = %UndoSave
+@onready var more_toggle_button: Button = %MoreToggle
+@onready var more_row: HBoxContainer = %MoreRow
+@onready var save_all_button: Button = %SaveAll
 @onready var publish_button: Button = %PublishGif
 @onready var upload_button: Button = %UploadFrame
 
@@ -38,13 +57,16 @@ var _state_name_cache := {}  # asset id -> state name (session lifetime)
 func _ready() -> void:
 	api = API.new()
 	_load_config()
-	for category in CATEGORIES:
-		category_option.add_item(category.capitalize())
 	secret_key_edit.secret = true
 	secret_key_edit.text_changed.connect(_on_key_edited)
 	save_key_button.pressed.connect(_on_save_key_pressed)
+	key_toggle_button.toggled.connect(func(pressed: bool) -> void: key_row.visible = pressed)
+	more_toggle_button.toggled.connect(func(pressed: bool) -> void: more_row.visible = pressed)
+	back_button.pressed.connect(_on_back_pressed)
 	refresh_button.pressed.connect(_refresh)
-	pull_aseprite_button.pressed.connect(_on_pull_aseprite_pressed)
+	asset_list.item_selected.connect(_on_asset_item_selected)
+	asset_list.item_activated.connect(_on_asset_item_activated)
+	pull_animation_button.pressed.connect(_on_pull_animation_pressed)
 	pull_sheet_button.pressed.connect(_on_pull_sheet_pressed)
 	save_back_button.pressed.connect(_on_save_back_pressed)
 	save_all_button.pressed.connect(_on_save_all_pressed)
@@ -54,6 +76,9 @@ func _ready() -> void:
 	save_tag_option.item_selected.connect(
 			func(i: int) -> void: _selected_tag = save_tag_option.get_item_text(i))
 	visibility_changed.connect(_on_visibility_changed)
+	_update_nav_controls()
+	_update_action_buttons()
+	_refresh_save_tags()
 	_set_status("Paste your pixellab.ai secret key (from pixellab.ai/account), then Refresh.")
 
 
@@ -65,15 +90,11 @@ func _on_visibility_changed() -> void:
 
 ## Save-back targets live in project metadata (set at pull time). Repopulate
 ## the tag picker from the CURRENT project every time the dialog opens.
-## Also syncs every action button's availability to the current project:
-##   Save edits back / Save all back — need pulled source + a mapped tag.
-##   Undo last save — needs a stored previous-frames snapshot.
-##   Publish tag as GIF — needs any non-empty project (no pull required).
 func _refresh_save_tags() -> void:
 	save_tag_option.clear()
-	var project := Global.current_project
-	undo_button.disabled = project == null or not project.has_meta("pixellab_undo")
-	publish_button.disabled = project == null or project.is_empty()
+	var project: Variant = Global.current_project
+	undo_button.disabled = _busy or project == null or not project.has_meta("pixellab_undo")
+	publish_button.disabled = _busy or project == null or project.is_empty()
 	save_back_button.disabled = true
 	save_all_button.disabled = true
 	if project == null or not project.has_meta("pixellab_source"):
@@ -94,8 +115,8 @@ func _refresh_save_tags() -> void:
 		save_tag_option.select(restore_index)
 	var has_jobs: bool = not Util.collect_save_jobs(project.animation_tags, map).is_empty() \
 			or Util.has_mapped_rotations(project.animation_tags, map)
-	save_back_button.disabled = tags_found == 0
-	save_all_button.disabled = not has_jobs
+	save_back_button.disabled = _busy or tags_found == 0
+	save_all_button.disabled = _busy or not has_jobs
 
 
 func _load_config() -> void:
@@ -104,6 +125,9 @@ func _load_config() -> void:
 		api.secret_key = config.get_value("pixellab", "secret_key", "")
 		if not api.secret_key.is_empty():
 			secret_key_edit.text = api.secret_key
+	var has_key: bool = not api.secret_key.is_empty()
+	key_row.visible = not has_key
+	key_toggle_button.button_pressed = not has_key
 
 
 func _save_config() -> void:
@@ -127,6 +151,8 @@ func _on_save_key_pressed() -> void:
 		var credits: Variant = balance.json.get("credits", {})
 		# v2 shape: credits is {type: "usd", usd: <float>}
 		var credits_text := str(credits.get("usd", credits)) if credits is Dictionary else str(credits)
+		key_row.visible = false
+		key_toggle_button.button_pressed = false
 		_set_status("Key saved. Balance: %s USD" % credits_text)
 	else:
 		_set_status("Key saved, but balance check failed: %s" % balance.error, true)
@@ -142,10 +168,76 @@ func _set_status(text: String, is_error := false) -> void:
 
 func _set_busy(busy: bool) -> void:
 	_busy = busy
-	for button: Button in [refresh_button, pull_aseprite_button, pull_sheet_button,
-			save_back_button, save_all_button, undo_button, publish_button,
-			upload_button, save_key_button]:
+	for button: Button in [refresh_button, upload_button, save_key_button,
+			key_toggle_button, more_toggle_button]:
 		button.disabled = busy
+	if busy:
+		for button: Button in [back_button, pull_animation_button, pull_sheet_button,
+				save_back_button, save_all_button, undo_button, publish_button]:
+			button.disabled = true
+	else:
+		_update_nav_controls()
+		_update_action_buttons()
+		_refresh_save_tags()
+
+
+func _update_nav_controls() -> void:
+	_update_breadcrumb()
+	back_button.disabled = _busy or (_nav_level == NavLevel.FOLDERS) \
+			or (_nav_level == NavLevel.CATEGORIES and not _has_folders)
+	action_row.visible = (_nav_level == NavLevel.ANIMATIONS)
+
+
+func _update_breadcrumb() -> void:
+	var parts: Array = ["All assets"]
+	if _has_folders and _nav_level > NavLevel.FOLDERS \
+			and not _current_folder_label.is_empty() and _current_folder != "__all__":
+		parts.append(_current_folder_label)
+	if _nav_level >= NavLevel.ASSETS:
+		parts.append("Characters" if _current_category == "characters" else "Objects")
+	if _nav_level >= NavLevel.STATES:
+		var raw_aname: Variant = _current_asset_group.get("name")
+		var aname := "Asset" if raw_aname == null or str(raw_aname).is_empty() else str(raw_aname)
+		parts.append(aname)
+	if _nav_level == NavLevel.ANIMATIONS and not _skipped_states_level:
+		var raw_st: Variant = _current_state.get("state_name")
+		var st_label := "" if raw_st == null else str(raw_st).strip_edges()
+		if st_label.is_empty():
+			var raw_sn: Variant = _current_state.get("name")
+			st_label = "" if raw_sn == null else str(raw_sn).strip_edges()
+		if not st_label.is_empty():
+			parts.append(st_label)
+	breadcrumb_label.text = " > ".join(parts)
+
+
+func _update_action_buttons() -> void:
+	var can_pull := false
+	if not _busy and _nav_level == NavLevel.ANIMATIONS:
+		var leaf := _selected_asset()
+		var kind := str(leaf.get("kind", ""))
+		var urls: Variant = leaf.get("frame_urls", [])
+		can_pull = (kind == "animation" or kind == "rotations") \
+				and urls is Array and not urls.is_empty()
+	pull_animation_button.disabled = not can_pull
+	pull_sheet_button.disabled = not can_pull
+
+
+func _list_all_category(category: String) -> Dictionary:
+	var items: Array = []
+	var total := 0
+	var offset := 0
+	while true:
+		var res = await api.list_assets(self, category, 100, offset)
+		if not res.ok:
+			return {"ok": false, "items": items, "total": total,
+					"error": str(res.get("error", "Listing failed"))}
+		var page: Array = res.get("items", [])
+		total = int(res.get("total", page.size()))
+		items.append_array(page)
+		if page.is_empty() or items.size() >= total:
+			break
+		offset += page.size()
+	return {"ok": true, "items": items, "total": total, "error": ""}
 
 
 func _refresh() -> void:
@@ -154,110 +246,311 @@ func _refresh() -> void:
 	if api.secret_key.is_empty():
 		_set_status("Enter your secret key first.", true)
 		return
+	_list_generation += 1
 	asset_list.clear()
-	var category: String = CATEGORIES[category_option.selected]
 	_set_busy(true)
-	_set_status("Listing %s..." % category)
-	var res = await api.list_assets(self, category)
-	_set_busy(false)
-	if not res.ok:
-		_set_status("Listing failed: %s" % res.error, true)
+	_set_status("Loading library...")
+	var chars_res := await _list_all_category("characters")
+	if not chars_res.ok:
+		_set_busy(false)
+		_set_status("Listing failed: %s" % chars_res.error, true)
 		return
-	# Grouped rendering: bold header rows per PixelLab project/group.
-	var rows: Array = Util.grouped_rows(res.items)
-	for row in rows:
-		var header_idx := asset_list.add_item("— %s —" % row["header"])
-		asset_list.set_item_disabled(header_idx, true)
-		for item in row["items"]:
-			# Row label = the STATE name, not the asset name. Every state of
-			# one character shares the character's name, so labelling rows
-			# with it made them indistinguishable ("The Producer" x N). The
-			# list summary carries state_name ("Name of this state within the
-			# character" — OpenAPI CharacterSummary/ObjectSummary, string or
-			# null); the group header above already shows the character name.
-			# Fall back to the name when a state is null/missing (str(null)
-			# renders "<null>" — guard before converting).
-			var raw_state: Variant = item.get("state_name")
-			var state_label := "" if raw_state == null else str(raw_state)
-			var name_label: String = str(item.get("name", "(unnamed)"))
-			var label: String = state_label if not state_label.is_empty() else name_label
-			var size_info: Dictionary = item.get("size", {})
-			var dims := "%dx%d" % [int(size_info.get("width", 0)), int(size_info.get("height", 0))] if size_info else ""
-			var suffix := "  [%s, %d dir]" % [dims, item.get("directions", 1)] if not dims.is_empty() else ""
-			var idx := asset_list.add_item(label + suffix)
-			asset_list.set_item_metadata(idx, {
-				"id": str(item.get("id", "")), "name": name_label,
-				"state_name": state_label,
-				"group_id": str(item.get("group_id", "")),
-				"preview_url": str(item.get("preview_url", "")),
-			})
-	_set_status("Loaded %d of %d %s." % [res.items.size(), res.total, category])
-	# Thumbnails: fire-and-forget, generation-guarded against stale fills.
-	# The same walk collects the rows whose summary carried NO state_name —
-	# some servers omit it from list summaries (the OpenAPI schema allows
-	# absent/null; the spec example documents state_name only on the detail).
-	# States of one character always share a group, so grouped summary rows
-	# without a state get a detail fetch (which does document state_name) and
-	# are relabelled; results are cached per asset id for the session.
+	var objs_res := await _list_all_category("objects")
+	_detail_cache.clear()
+	_data_by_category["characters"] = chars_res.items
+	_totals_by_category["characters"] = chars_res.total
+	if objs_res.ok:
+		_data_by_category["objects"] = objs_res.items
+		_totals_by_category["objects"] = objs_res.total
+	else:
+		_data_by_category["objects"] = []
+		_totals_by_category["objects"] = 0
+	var all_items: Array = _data_by_category["characters"] + _data_by_category["objects"]
+	var folders: Array = Util.collect_tag_folders(all_items)
+	if not folders.is_empty():
+		_has_folders = true
+		_nav_level = NavLevel.FOLDERS
+		_current_folder = ""
+		_current_folder_label = ""
+	else:
+		_has_folders = false
+		_nav_level = NavLevel.CATEGORIES
+		_current_folder = "__all__"
+		_current_folder_label = ""
+	_current_category = "characters"
+	_current_asset_group = {}
+	_current_state = {}
+	_skipped_states_level = false
+	_set_busy(false)
+	_render_current_level()
+	_set_status("Loaded %d characters, %d objects." %
+			[_data_by_category["characters"].size(), _data_by_category["objects"].size()])
+
+
+func _render_current_level() -> void:
 	_list_generation += 1
 	var gen := _list_generation
-	var flat_idx := 0
-	var pending: Array = []  # [[row_index, item], ...]
-	for row in rows:
-		flat_idx += 1  # skip header row
-		for item in row["items"]:
-			var preview: String = str(item.get("preview_url", ""))
-			if not preview.is_empty():
-				_thumbnails_pending += 1
-				_fetch_thumbnail(gen, flat_idx, preview)
-			var asset_id := str(item.get("id", ""))
-			var summary_state: Variant = item.get("state_name")
-			if summary_state != null and not str(summary_state).is_empty():
-				_state_name_cache[asset_id] = str(summary_state)
-			elif _state_name_cache.has(asset_id):
-				item["state_name"] = _state_name_cache[asset_id]
-				_relabel_row(flat_idx, item)
-			elif str(item.get("group_id", "")) != "":
-				pending.append([flat_idx, item])
-			flat_idx += 1
-	# Awaited completion pass: label states the summary omitted.
-	if not pending.is_empty():
-		_set_status("Fetching state names (%d)..." % pending.size())
-		for pair in pending:
-			if gen != _list_generation:
-				return  # a newer refresh owns the list now
-			var idx: int = pair[0]
-			var item: Dictionary = pair[1]
-			var d: Dictionary
-			if category == "characters":
-				d = await api.get_character_detail(self, str(item.get("id", "")))
-			else:
-				d = await api.get_object_detail(self, str(item.get("id", "")))
-			if not (d.ok and d.json is Dictionary):
-				continue
-			var detail_state: Variant = d.json.get("state_name")
-			if detail_state != null and not str(detail_state).is_empty():
-				item["state_name"] = str(detail_state)
-				_state_name_cache[str(item.get("id", ""))] = str(detail_state)
-				_relabel_row(idx, item)
-		if gen == _list_generation:
-			_set_status("Loaded %d of %d %s." % [res.items.size(), res.total, category])
+	asset_list.clear()
+	_update_nav_controls()
+	match _nav_level:
+		NavLevel.FOLDERS:
+			var all_items: Array = _data_by_category["characters"] + _data_by_category["objects"]
+			var folders: Array = Util.collect_tag_folders(all_items)
+			for f in folders:
+				var idx := asset_list.add_item("%s  (%d)" % [f["label"], int(f["count"])])
+				asset_list.set_item_metadata(idx, {
+					"kind": "folder",
+					"key": str(f["key"]),
+					"label": str(f["label"]),
+				})
+		NavLevel.CATEGORIES:
+			var chars := Util.filter_items_by_folder(_data_by_category["characters"], _current_folder)
+			var objs := Util.filter_items_by_folder(_data_by_category["objects"], _current_folder)
+			var char_groups := Util.group_assets_for_browser(chars)
+			var obj_groups := Util.group_assets_for_browser(objs)
+			var char_text := "Characters  (%d)" % char_groups.size() \
+					if char_groups.size() == chars.size() \
+					else "Characters  (%d, %d states)" % [char_groups.size(), chars.size()]
+			var obj_text := "Objects  (%d)" % obj_groups.size() \
+					if obj_groups.size() == objs.size() \
+					else "Objects  (%d, %d states)" % [obj_groups.size(), objs.size()]
+			var c_idx := asset_list.add_item(char_text)
+			asset_list.set_item_metadata(c_idx, {"kind": "category", "category": "characters"})
+			var o_idx := asset_list.add_item(obj_text)
+			asset_list.set_item_metadata(o_idx, {"kind": "category", "category": "objects"})
+		NavLevel.ASSETS:
+			var filtered := Util.filter_items_by_folder(
+					_data_by_category.get(_current_category, []), _current_folder)
+			var groups := Util.group_assets_for_browser(filtered)
+			for grp in groups:
+				var states: Array = grp.get("states", [])
+				var label: String = str(grp.get("name", "(unnamed)"))
+				if states.size() > 1:
+					label = "%s  (%d states)" % [label, states.size()]
+				var idx := asset_list.add_item(label)
+				asset_list.set_item_metadata(idx, {"kind": "asset_group", "group": grp})
+				var preview := str(grp.get("preview_url", ""))
+				if not preview.is_empty():
+					_thumbnails_pending += 1
+					_fetch_thumbnail(gen, idx, preview)
+		NavLevel.STATES:
+			var states: Array = _current_asset_group.get("states", [])
+			var pending: Array = []
+			for st in states:
+				var asset_id := str(st.get("id", ""))
+				if _state_name_cache.has(asset_id):
+					st["state_name"] = _state_name_cache[asset_id]
+				var idx := asset_list.add_item(_format_state_row(st))
+				asset_list.set_item_metadata(idx, {"kind": "state", "item": st})
+				var raw_prev: Variant = st.get("preview_url")
+				var preview := "" if raw_prev == null else str(raw_prev)
+				if not preview.is_empty():
+					_thumbnails_pending += 1
+					_fetch_thumbnail(gen, idx, preview)
+				var raw_state: Variant = st.get("state_name")
+				var state_label := "" if raw_state == null else str(raw_state)
+				var raw_gid: Variant = st.get("group_id")
+				var gid := "" if raw_gid == null else str(raw_gid)
+				if not state_label.is_empty():
+					_state_name_cache[asset_id] = state_label
+				elif not gid.is_empty():
+					pending.append([idx, st])
+			if not pending.is_empty():
+				_complete_state_names(gen, pending)
+	_update_action_buttons()
 
 
-## Re-renders one asset row's text from its (possibly updated) fields. The
-## label rules are the same as in _refresh: state name when present, else the
-## asset name, plus the [size, N dir] suffix.
+func _format_state_row(item: Dictionary) -> String:
+	var raw_state: Variant = item.get("state_name")
+	var state_label := "" if raw_state == null else str(raw_state)
+	var raw_name: Variant = item.get("name")
+	var name_label := "(unnamed)" if raw_name == null or str(raw_name).is_empty() else str(raw_name)
+	var label: String = state_label if not state_label.is_empty() else name_label
+	var raw_size: Variant = item.get("size")
+	var size_info: Dictionary = raw_size if raw_size is Dictionary else {}
+	var dims := "%dx%d" % [int(size_info.get("width", 0)), int(size_info.get("height", 0))] \
+			if not size_info.is_empty() else ""
+	var suffix := ""
+	if not dims.is_empty():
+		if item.has("animation_count"):
+			suffix = "  [%s, %d anim]" % [dims, int(item.get("animation_count", 0))]
+		else:
+			suffix = "  [%s, %d dir]" % [dims, int(item.get("directions", 1))]
+	return label + suffix
+
+
 func _relabel_row(idx: int, item: Dictionary) -> void:
 	if idx >= asset_list.item_count:
 		return
-	var raw_state: Variant = item.get("state_name")
-	var state_label := "" if raw_state == null else str(raw_state)
-	var name_label: String = str(item.get("name", "(unnamed)"))
-	var label: String = state_label if not state_label.is_empty() else name_label
-	var size_info: Dictionary = item.get("size", {})
-	var dims := "%dx%d" % [int(size_info.get("width", 0)), int(size_info.get("height", 0))] if size_info else ""
-	var suffix := "  [%s, %d dir]" % [dims, item.get("directions", 1)] if not dims.is_empty() else ""
-	asset_list.set_item_text(idx, label + suffix)
+	asset_list.set_item_text(idx, _format_state_row(item))
+
+
+func _complete_state_names(gen: int, pending: Array) -> void:
+	for pair in pending:
+		if gen != _list_generation:
+			return
+		var idx: int = pair[0]
+		var item: Dictionary = pair[1]
+		var asset_id := str(item.get("id", ""))
+		var cache_key := "%s:%s" % [_current_category, asset_id]
+		var detail_json: Dictionary = {}
+		if _detail_cache.has(cache_key):
+			detail_json = _detail_cache[cache_key]
+		else:
+			var d: Dictionary
+			if _current_category == "characters":
+				d = await api.get_character_detail(self, asset_id)
+			else:
+				d = await api.get_object_detail(self, asset_id)
+			if not (d.ok and d.json is Dictionary):
+				continue
+			detail_json = d.json
+			_detail_cache[cache_key] = detail_json
+		if gen != _list_generation:
+			return
+		var detail_state: Variant = detail_json.get("state_name")
+		if detail_state != null and not str(detail_state).is_empty():
+			item["state_name"] = str(detail_state)
+			_state_name_cache[asset_id] = str(detail_state)
+			_relabel_row(idx, item)
+
+
+func _open_state_animations(state_item: Dictionary) -> void:
+	var asset_id := str(state_item.get("id", ""))
+	var cache_key := "%s:%s" % [_current_category, asset_id]
+	var detail: Dictionary = {}
+	if _detail_cache.has(cache_key):
+		detail = _detail_cache[cache_key]
+	else:
+		_set_busy(true)
+		_set_status("Loading animations...")
+		var d: Dictionary
+		if _current_category == "characters":
+			d = await api.get_character_detail(self, asset_id)
+		else:
+			d = await api.get_object_detail(self, asset_id)
+		_set_busy(false)
+		if not (d.ok and d.json is Dictionary):
+			_set_status("Failed to load asset details: %s" % str(d.get("error", "unknown error")), true)
+			return
+		detail = d.json
+		_detail_cache[cache_key] = detail
+	var detail_state: Variant = detail.get("state_name")
+	if detail_state != null and not str(detail_state).is_empty():
+		state_item["state_name"] = str(detail_state)
+		_state_name_cache[asset_id] = str(detail_state)
+	_nav_level = NavLevel.ANIMATIONS
+	_list_generation += 1
+	var gen := _list_generation
+	asset_list.clear()
+	_update_nav_controls()
+	var kind := "character" if _current_category == "characters" else "object"
+	var leaves := Util.extract_animation_leaves(detail, asset_id, kind)
+	var raw_aname: Variant = state_item.get("name", detail.get("name", "Asset"))
+	var asset_name := "Asset" if raw_aname == null or str(raw_aname).is_empty() else str(raw_aname)
+	var raw_sname: Variant = state_item.get("state_name", detail.get("state_name"))
+	var state_name := "" if raw_sname == null else str(raw_sname)
+	for leaf in leaves:
+		var text := ""
+		if leaf["kind"] == "rotations":
+			var sz: Dictionary = leaf.get("size", {}) if leaf.get("size") is Dictionary else {}
+			var dims := "%dx%d" % [int(sz.get("width", 0)), int(sz.get("height", 0))] \
+					if not sz.is_empty() and int(sz.get("width", 0)) > 0 else ""
+			if leaf["label"] == "Base image":
+				text = "Base image  [%s]" % dims if not dims.is_empty() else "Base image"
+			else:
+				text = "Rotations  [%s, %d dir]" % [dims, int(leaf["frame_count"])] \
+						if not dims.is_empty() else "Rotations  [%d dir]" % int(leaf["frame_count"])
+		else:
+			if str(leaf["direction"]).is_empty():
+				text = "%s  [%df]" % [leaf["label"], int(leaf["frame_count"])]
+			else:
+				text = "%s — %s  [%df]" % [leaf["label"], leaf["direction"], int(leaf["frame_count"])]
+		var leaf_meta: Dictionary = leaf.duplicate()
+		leaf_meta["category"] = _current_category
+		leaf_meta["asset_id"] = asset_id
+		leaf_meta["asset_name"] = asset_name
+		leaf_meta["state_name"] = state_name
+		var idx := asset_list.add_item(text)
+		asset_list.set_item_metadata(idx, leaf_meta)
+		var preview := str(leaf_meta.get("preview_url", ""))
+		if not preview.is_empty():
+			_thumbnails_pending += 1
+			_fetch_thumbnail(gen, idx, preview)
+	_update_action_buttons()
+	if leaves.is_empty():
+		_set_status("No animations or rotations found for this state.")
+	else:
+		_set_status("Select an animation to pull (%d available)." % leaves.size())
+
+
+func _on_back_pressed() -> void:
+	if _busy:
+		return
+	match _nav_level:
+		NavLevel.ANIMATIONS:
+			_nav_level = NavLevel.ASSETS if _skipped_states_level else NavLevel.STATES
+			_render_current_level()
+		NavLevel.STATES:
+			_nav_level = NavLevel.ASSETS
+			_render_current_level()
+		NavLevel.ASSETS:
+			_nav_level = NavLevel.CATEGORIES
+			_render_current_level()
+		NavLevel.CATEGORIES:
+			if _has_folders:
+				_nav_level = NavLevel.FOLDERS
+				_render_current_level()
+
+
+func _on_asset_item_selected(index: int) -> void:
+	if _busy:
+		return
+	var meta: Variant = asset_list.get_item_metadata(index)
+	if not (meta is Dictionary):
+		return
+	match str(meta.get("kind", "")):
+		"folder":
+			_current_folder = str(meta.get("key", "__all__"))
+			_current_folder_label = str(meta.get("label", ""))
+			_nav_level = NavLevel.CATEGORIES
+			_render_current_level()
+		"category":
+			_current_category = str(meta.get("category", "characters"))
+			_nav_level = NavLevel.ASSETS
+			_render_current_level()
+		"asset_group":
+			var grp: Dictionary = meta.get("group", {})
+			_current_asset_group = grp
+			var states: Array = grp.get("states", [])
+			if states.size() == 1:
+				_skipped_states_level = true
+				_current_state = states[0]
+				await _open_state_animations(_current_state)
+			else:
+				_skipped_states_level = false
+				_nav_level = NavLevel.STATES
+				_render_current_level()
+		"state":
+			_skipped_states_level = false
+			_current_state = meta.get("item", {})
+			await _open_state_animations(_current_state)
+		"animation", "rotations":
+			_update_action_buttons()
+			var urls: Variant = meta.get("frame_urls", [])
+			if urls is Array and urls.is_empty():
+				_set_status("No frame PNG URLs available for this item.", true)
+			else:
+				_set_status("Ready to pull: %s (%d frame(s))." %
+						[asset_list.get_item_text(index), int(meta.get("frame_count", 0))])
+
+
+func _on_asset_item_activated(index: int) -> void:
+	if _busy or _nav_level != NavLevel.ANIMATIONS:
+		return
+	var meta: Variant = asset_list.get_item_metadata(index)
+	if meta is Dictionary and str(meta.get("kind", "")) in ["animation", "rotations"]:
+		await _on_pull_animation_pressed()
 
 
 func _fetch_thumbnail(gen: int, idx: int, url: String) -> void:
@@ -298,98 +591,175 @@ func _selected_asset() -> Dictionary:
 	return meta if meta is Dictionary else {}
 
 
-## Pull as Aseprite: downloads the tagged file and opens it as its own
-## Pixelorama project (frames, layers and animation tags preserved), then
-## records the source mapping so "Save edits back" can target the cloud.
-func _on_pull_aseprite_pressed() -> void:
+## Downloads PNG frame URLs for the selected animation/rotations leaf via
+## auth-free CDN fetch and decodes them into Images.
+func _download_leaf_images(leaf: Dictionary) -> Dictionary:
+	var urls: Variant = leaf.get("frame_urls", [])
+	if not (urls is Array) or urls.is_empty():
+		return {"ok": false, "images": [], "error": "No frame PNG URLs available."}
+	var images: Array = []
+	for i in range(urls.size()):
+		_set_status("Downloading frame %d/%d..." % [i + 1, urls.size()])
+		var bytes = await api.fetch_preview(self, str(urls[i]))
+		if bytes.is_empty():
+			return {"ok": false, "images": [],
+					"error": "Failed to download frame %d/%d." % [i + 1, urls.size()]}
+		var img := Image.new()
+		if img.load_png_from_buffer(bytes) != OK:
+			return {"ok": false, "images": [],
+					"error": "Frame %d/%d is not a valid PNG." % [i + 1, urls.size()]}
+		images.append(img)
+	return {"ok": true, "images": images, "error": ""}
+
+
+## Pull Animation: downloads native-dimension PNG frames and creates a single
+## tagged Pixelorama project sized strictly to that animation's dimensions.
+func _on_pull_animation_pressed() -> void:
 	if _busy:
 		return
-	var asset := _selected_asset()
-	if asset.is_empty():
-		_set_status("Select an asset first.", true)
+	var leaf := _selected_asset()
+	var kind := str(leaf.get("kind", ""))
+	if kind != "animation" and kind != "rotations":
+		_set_status("Select an animation or rotations entry first.", true)
 		return
-	var category: String = CATEGORIES[category_option.selected]
+	var urls: Variant = leaf.get("frame_urls", [])
+	if not (urls is Array) or urls.is_empty():
+		_set_status("No frame PNG URLs available for this item.", true)
+		return
 	_set_busy(true)
-	_set_status("Downloading Aseprite file for %s..." % asset["name"])
-	var res = await api.download_aseprite(self, category, asset["id"])
-	if not res.ok:
+	var dl := await _download_leaf_images(leaf)
+	if not dl.ok:
 		_set_busy(false)
-		_set_status("Download failed: %s" % res.error, true)
+		_set_status(dl.error, true)
 		return
-	var tmp_path := "user://tmp_pull.aseprite"
-	var file := FileAccess.open(tmp_path, FileAccess.WRITE)
-	if file == null:
+	var images: Array = dl.images
+	var w := 0
+	var h := 0
+	for img: Image in images:
+		w = maxi(w, img.get_width())
+		h = maxi(h, img.get_height())
+	if w <= 0 or h <= 0:
 		_set_busy(false)
-		_set_status("Could not buffer the downloaded file.", true)
+		_set_status("Downloaded frames have invalid dimensions.", true)
 		return
-	file.store_buffer(res.ase)
-	file.close()
-	var projects_before := Global.projects.size()
-	load("res://src/Classes/SoftwareParsers/AsepriteParser.gd").open_aseprite_file(tmp_path)
-	if Global.projects.size() != projects_before + 1:
-		_set_busy(false)
-		_set_status("Import failed — not a valid Aseprite file?", true)
-		return
-	var source := {"source": category, "id": asset["id"], "name": asset["name"],
-			"map": {}, "pulled_at": Time.get_datetime_string_from_system()}
-	if category == "characters":
-		var detail = await api.get_character_detail(self, asset["id"])
-		if detail.ok and detail.json is Dictionary:
-			source["map"] = Util.build_tag_target_map(detail.json, asset["id"], "character")
-		else:
-			source["map"] = {Util.ROTATIONS_TAG: ""}
+	var ProjectClass: GDScript = load("res://src/Classes/Project.gd")
+	var PixelLayerClass: GDScript = load("res://src/Classes/Layers/PixelLayer.gd")
+	var FrameClass: GDScript = load("res://src/Classes/Frame.gd")
+	var AnimationTagClass: GDScript = load("res://src/Classes/AnimationTag.gd")
+	var dir_str := str(leaf.get("direction", ""))
+	var title := "%s - %s" % [leaf.get("asset_name", "Asset"), leaf.get("label", "Animation")]
+	if not dir_str.is_empty():
+		title += " (%s)" % dir_str
+	var empty_frames := Array([], TYPE_OBJECT, &"RefCounted", FrameClass)
+	var project: Variant = ProjectClass.new(empty_frames, title, Vector2i(w, h))
+	project.fps = 4.0 if kind == "rotations" else 8.0
+	var layer: Variant = PixelLayerClass.new(project, str(leaf.get("label", "Layer")))
+	layer.index = 0
+	project.layers.append(layer)
+	for img: Image in images:
+		var frame_img: Image = img.duplicate()
+		if frame_img.get_format() != project.get_image_format():
+			frame_img.convert(project.get_image_format())
+		if frame_img.get_size() != Vector2i(w, h):
+			var padded := Image.create_empty(w, h, false, project.get_image_format())
+			@warning_ignore("integer_division")
+			var ox := (w - frame_img.get_width()) / 2
+			@warning_ignore("integer_division")
+			var oy := (h - frame_img.get_height()) / 2
+			padded.blit_rect(frame_img,
+					Rect2i(0, 0, frame_img.get_width(), frame_img.get_height()),
+					Vector2i(ox, oy))
+			frame_img = padded
+		var frame: Variant = FrameClass.new()
+		frame.cels.append(layer.new_cel_from_image(frame_img))
+		project.frames.append(frame)
+	project.order_layers()
+	var tag_name := str(leaf.get("tag_name", "anim"))
+	var tags: Array = project.animation_tags.duplicate()
+	tags.clear()
+	tags.append(AnimationTagClass.new(tag_name, Color.RED, 1, images.size()))
+	project.animation_tags = tags
+	Global.projects.append(project)
+	if Global.tabs != null:
+		Global.tabs.current_tab = Global.tabs.get_tab_count() - 1
 	else:
-		var detail = await api.get_object_detail(self, asset["id"])
-		if detail.ok and detail.json is Dictionary:
-			source["map"] = Util.build_tag_target_map(detail.json, asset["id"], "object")
-		else:
-			source["map"] = {"*": "object:%s" % asset["id"]}
-	# Rotation direction order, recorded at pull time so save-back can detect
-	# order drift later (free GET; failure only means no drift check exists).
-	var sheet = await api.download_spritesheet(self, category, asset["id"])
-	if sheet.ok:
-		source["rotations_directions"] = Util.layout_rotations_directions(sheet.layout)
-	Global.current_project.set_meta("pixellab_source", source)
+		Global.current_project = project
+	var source: Dictionary
+	if kind == "rotations":
+		source = {
+			"source": str(leaf.get("category", "characters")),
+			"id": str(leaf.get("asset_id", "")),
+			"name": str(leaf.get("asset_name", "Asset")),
+			"state_name": str(leaf.get("state_name", "")),
+			"animation_label": str(leaf.get("label", "Rotations")),
+			"pulled_mode": "direct_rotations",
+			"map": {Util.ROTATIONS_TAG: str(leaf.get("target", ""))},
+			"rotations_directions": leaf.get("directions", []),
+			"canvas": {"width": w, "height": h},
+			"pulled_at": Time.get_datetime_string_from_system(),
+		}
+	else:
+		source = {
+			"source": str(leaf.get("category", "characters")),
+			"id": str(leaf.get("asset_id", "")),
+			"name": str(leaf.get("asset_name", "Asset")),
+			"state_name": str(leaf.get("state_name", "")),
+			"animation_label": str(leaf.get("label", "Animation")),
+			"direction": dir_str,
+			"pulled_mode": "animation",
+			"map": {tag_name: str(leaf.get("target", ""))},
+			"canvas": {"width": w, "height": h},
+			"pulled_at": Time.get_datetime_string_from_system(),
+		}
+	project.set_meta("pixellab_source", source)
 	_set_busy(false)
 	_refresh_save_tags()
-	_set_status("Pulled %s as its own project (%d frames, %d tags). Save-back targets recorded." %
-			[asset["name"], Global.current_project.frames.size(),
-			Global.current_project.animation_tags.size()])
+	_set_status("Pulled %s (%dx%d, %d frames). Ready to edit and Save back." %
+			[title, w, h, images.size()])
 
 
-## Legacy path: flat spritesheet pulled as one new layer in the current project.
+## Pull as Sheet Layer: downloads PNG frames, stitches into a horizontal strip,
+## and adds it as a new layer in the current project.
 func _on_pull_sheet_pressed() -> void:
 	if _busy:
 		return
-	var asset := _selected_asset()
-	if asset.is_empty():
-		_set_status("Select an asset first.", true)
+	var leaf := _selected_asset()
+	var kind := str(leaf.get("kind", ""))
+	if kind != "animation" and kind != "rotations":
+		_set_status("Select an animation or rotations entry first.", true)
 		return
-	var category: String = CATEGORIES[category_option.selected]
+	if Global.current_project == null:
+		_set_status("No project open.", true)
+		return
+	var urls: Variant = leaf.get("frame_urls", [])
+	if not (urls is Array) or urls.is_empty():
+		_set_status("No frame PNG URLs available for this item.", true)
+		return
 	_set_busy(true)
-	_set_status("Downloading spritesheet for %s..." % asset["name"])
-	var res = await api.download_spritesheet(self, category, asset["id"])
-	if not res.ok:
+	var dl := await _download_leaf_images(leaf)
+	if not dl.ok:
 		_set_busy(false)
-		_set_status("Download failed: %s" % res.error, true)
+		_set_status(dl.error, true)
 		return
-	var image := Image.new()
-	if image.load_png_from_buffer(res.png) != OK:
+	var images: Array = dl.images
+	var strip: Image = Util.stitch_horizontal_strip(images)
+	if strip == null:
 		_set_busy(false)
-		_set_status("Downloaded data is not a valid PNG.", true)
+		_set_status("Failed to stitch downloaded frames.", true)
 		return
-	OpenSave.open_image_as_new_layer(image, str(asset["name"]))
+	var layer_name := str(leaf.get("label", "Layer"))
+	var dir_str := str(leaf.get("direction", ""))
+	if not dir_str.is_empty():
+		layer_name += " (%s)" % dir_str
+	OpenSave.open_image_as_new_layer(strip, layer_name)
 	_set_busy(false)
-	_set_status("Pulled %s into the project as a new layer (%dx%d)." %
-			[asset["name"], image.get_width(), image.get_height()])
+	_set_status("Pulled %s as sheet layer (%dx%d, %d frames)." %
+			[layer_name, strip.get_width(), strip.get_height(), images.size()])
 
 
-## Builds the per-direction save jobs for the project's rotations tag against
-## a fresh spritesheet layout, or {ok: false, error} when rotations cannot be
-## planned (no tag, fetch failure, count/order drift — the error says which).
-## canvas: the asset's rotation canvas (detail "size") when the caller already
-## fetched it; when empty, the detail is fetched here (needed for mixed-canvas
-## assets whose sheet cells are bigger than their rotation canvas).
+## Builds the per-direction save jobs for the project's rotations tag.
+## Direct-pulled rotations use their recorded direction order without fetching
+## a spritesheet; legacy Aseprite-pulled projects fall back to fresh layout.
 func _rotations_jobs_for(project: Variant, source: Dictionary, canvas := {}) -> Dictionary:
 	var none := {"ok": false, "error": "", "jobs": []}
 	var map: Dictionary = source.get("map", {})
@@ -405,6 +775,12 @@ func _rotations_jobs_for(project: Variant, source: Dictionary, canvas := {}) -> 
 	if tag == null:
 		none["error"] = "the project has no rotations tag"
 		return none
+	if str(source.get("pulled_mode", "")) == "direct_rotations":
+		var dirs: Variant = source.get("rotations_directions", [])
+		if dirs is Array and not dirs.is_empty():
+			var stored_canvas: Variant = source.get("canvas", canvas)
+			return Util.direct_rotations_plan(marker, int(tag.from), int(tag.to),
+					dirs, stored_canvas if stored_canvas is Dictionary else canvas)
 	var asset_id := str(source.get("id", ""))
 	if canvas.is_empty():
 		_set_status("Fetching asset canvas size...")
@@ -425,10 +801,9 @@ func _rotations_jobs_for(project: Variant, source: Dictionary, canvas := {}) -> 
 			source.get("rotations_directions", []), canvas)
 
 
-## Renders and pushes one job set (the shared write path of Save edits back /
+## Renders and pushes one job set (the shared write path of Save back /
 ## Save all back). A failing job never blocks the others. Returns
-## {saved, changed, failed, undo_entries} — undo_entries carry the frames each
-## push replaced, ready for Undo to restore the cloud asset byte-for-byte.
+## {saved, changed, failed, undo_entries}.
 func _push_jobs(jobs: Array) -> Dictionary:
 	var saved := 0
 	var changed_total := 0
@@ -457,9 +832,6 @@ func _push_jobs(jobs: Array) -> Dictionary:
 			frames.append(png)
 		if render_failed:
 			continue
-		# A rotation target takes ONE image (the documented request shape —
-		# "a rotation" under .image); frames arrays are for animation
-		# directions. Single-frame rotation jobs therefore push via image.
 		var is_rotation_push: bool = job.has("direction") and frames.size() == 1
 		var res: Dictionary
 		if is_rotation_push:
@@ -481,13 +853,12 @@ func _push_jobs(jobs: Array) -> Dictionary:
 			"undo_entries": undo_entries}
 
 
-## Save edits back: sends the edited frames of the chosen tag to the exact
-## cloud animation they were pulled from. The rotations tag expands to one
-## push per direction (order validated against a fresh layout first).
+## Save back: sends the edited frames of the chosen tag to the exact cloud
+## animation or rotations they were pulled from.
 func _on_save_back_pressed() -> void:
 	if _busy:
 		return
-	var project := Global.current_project
+	var project: Variant = Global.current_project
 	if project == null:
 		return
 	if not project.has_meta("pixellab_source"):
@@ -503,7 +874,7 @@ func _on_save_back_pressed() -> void:
 	if target.is_empty():
 		_set_status("Tag '%s' has no cloud target (was it added after the pull?)" % tag_name, true)
 		return
-	var tag = null
+	var tag: Variant = null
 	for t in project.animation_tags:
 		if t.name == tag_name:
 			tag = t
@@ -526,7 +897,6 @@ func _on_save_back_pressed() -> void:
 	Export.cache_blended_frames(project)
 	var out: Dictionary = await _push_jobs(jobs)
 	if not out.undo_entries.is_empty():
-		# One snapshot slot: the LAST save wins.
 		project.set_meta("pixellab_undo", {"entries": out.undo_entries})
 	_set_busy(false)
 	_refresh_save_tags()
@@ -539,16 +909,12 @@ func _on_save_back_pressed() -> void:
 				[out.saved, jobs.size(), source.get("name", "asset"), "; ".join(out.failed)], true)
 
 
-## Save the WHOLE edited asset back: one /save-to-asset call per tagged
-## animation (the same write the PixelLab web editor performs), plus one call
-## per rotation direction when the project carries the rotations tag. A failing
-## tag never blocks the others; frame-count drift is caught BEFORE anything is
-## pushed by pre-checking against a fresh asset detail, and rotation order
-## drift against the pull-time directions.
+## Save all back: pushes every mapped tag in the project (used for multi-tag
+## Aseprite projects or single-tag projects alike).
 func _on_save_all_pressed() -> void:
 	if _busy:
 		return
-	var project := Global.current_project
+	var project: Variant = Global.current_project
 	if project == null:
 		return
 	if not project.has_meta("pixellab_source"):
@@ -564,9 +930,6 @@ func _on_save_all_pressed() -> void:
 	_set_busy(true)
 	var asset_id := str(source.get("id", ""))
 	var category := str(source.get("source", "characters"))
-	# ONE fresh detail serves both the animation count-check and the rotation
-	# canvas (sheet cells are the export's largest frame; rotation canvases can
-	# be smaller — the push crops, verified live against a real 128x128 asset).
 	var has_animations := not Util.collect_save_jobs(project.animation_tags, map).is_empty()
 	var detail: Dictionary = {"ok": false}
 	if has_animations or want_rotations:
@@ -575,8 +938,6 @@ func _on_save_all_pressed() -> void:
 			detail = await api.get_character_detail(self, asset_id)
 		else:
 			detail = await api.get_object_detail(self, asset_id)
-	# Rotations plan (fresh layout + order drift check). A planning failure
-	# fails ONLY the rotations tag — the rest still saves.
 	var rotations_error := ""
 	if want_rotations:
 		var canvas: Dictionary = detail.json.get("size", {}) \
@@ -603,7 +964,6 @@ func _on_save_all_pressed() -> void:
 	if not rotations_error.is_empty():
 		out["failed"].append("rotations: %s" % rotations_error)
 	if not out.undo_entries.is_empty():
-		# One snapshot slot: the last batch wins (same rule as single saves).
 		project.set_meta("pixellab_undo", {"entries": out.undo_entries})
 	_set_busy(false)
 	_refresh_save_tags()
@@ -615,13 +975,12 @@ func _on_save_all_pressed() -> void:
 		_set_status(summary + ". FAILED: " + "; ".join(out.failed), true)
 
 
-## Undo the last save-back (single tag or whole batch): the saved responses
-## carried the frames they replaced; pushing them back restores the cloud
-## asset byte-for-byte. The snapshot survives until the undo fully succeeds.
+## Undo the last save-back: pushes previous_frames back to restore the cloud
+## asset byte-for-byte.
 func _on_undo_pressed() -> void:
 	if _busy:
 		return
-	var project := Global.current_project
+	var project: Variant = Global.current_project
 	if project == null or not project.has_meta("pixellab_undo"):
 		_set_status("Nothing to undo — no save-back has happened in this session.", true)
 		return
@@ -632,9 +991,6 @@ func _on_undo_pressed() -> void:
 	for entry in entries:
 		_set_status("Restoring %s (%d/%d)..." %
 				[str(entry["target"]), restored + failed.size() + 1, entries.size()])
-		# Entries carry how they were pushed: rotation targets took a single
-		# image, animation directions took a frames array. Old v1.2 snapshots
-		# have no mode and default to frames.
 		var mode := str(entry.get("mode", "frames"))
 		var res: Dictionary
 		if mode == "image" and not entry["frames"].is_empty():
@@ -657,12 +1013,11 @@ func _on_undo_pressed() -> void:
 
 
 ## Publish the selected tag (or the whole project if no tag applies) to the
-## PixelLab gallery as an animated GIF — the way to keep a FULL edited
-## animation in the cloud when no origin asset exists. Free, pixel-exact.
+## PixelLab gallery as an animated GIF.
 func _on_publish_gif_pressed() -> void:
 	if _busy:
 		return
-	var project := Global.current_project
+	var project: Variant = Global.current_project
 	if project == null or project.is_empty():
 		_set_status("No project open.", true)
 		return
@@ -711,14 +1066,14 @@ func _on_publish_gif_pressed() -> void:
 func _on_upload_pressed() -> void:
 	if _busy:
 		return
-	var project := Global.current_project
+	var project: Variant = Global.current_project
 	if project == null or project.is_empty():
 		_set_status("No project open.", true)
 		return
 	_set_busy(true)
 	_set_status("Flattening current frame...")
 	Export.cache_blended_frames(project)
-	var frame := project.frames[project.current_frame]
+	var frame = project.frames[project.current_frame]
 	var image: Image = Export.blended_frames.get(frame)
 	if image == null:
 		_set_busy(false)
@@ -745,10 +1100,6 @@ func _on_upload_pressed() -> void:
 
 
 ## Centre-crops a PNG to the given {width, height} canvas when they differ.
-## Sheet cells are sized to the export's largest frame, while rotation
-## canvases can be smaller with the content centred inside the cell — the
-## server explicitly asks for pad-or-crop, never rescale. Verified live:
-## cropped cells wrote 0 changed pixels against real 128x128 targets.
 func _crop_to_canvas(png: PackedByteArray, canvas: Dictionary) -> PackedByteArray:
 	if canvas.is_empty() or not (canvas.has("width") and canvas.has("height")):
 		return png
@@ -760,7 +1111,7 @@ func _crop_to_canvas(png: PackedByteArray, canvas: Dictionary) -> PackedByteArra
 	if cw <= 0 or ch <= 0 or (img.get_width() == cw and img.get_height() == ch):
 		return png
 	if img.get_width() < cw or img.get_height() < ch:
-		return png  # smaller than target — cannot crop, let the server judge
+		return png
 	@warning_ignore("integer_division")
 	var x := (img.get_width() - cw) / 2
 	@warning_ignore("integer_division")

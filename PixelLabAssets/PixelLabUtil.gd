@@ -263,7 +263,8 @@ static func grouped_rows(items: Array) -> Array:
 static func _common_prefix_names(members: Array) -> String:
 	var names: Array = []
 	for m in members:
-		names.append(str(m.get("name", "")))
+		var raw_name: Variant = m.get("name")
+		names.append("" if raw_name == null else str(raw_name))
 	if names.is_empty():
 		return ""
 	var prefix: String = names[0]
@@ -271,3 +272,337 @@ static func _common_prefix_names(members: Array) -> String:
 		while not n.begins_with(prefix) and not prefix.is_empty():
 			prefix = prefix.substr(0, prefix.length() - 1)
 	return prefix.strip_edges()
+
+
+## Collects distinct non-empty tag folders across items. Returns [] when NO
+## item carries any tag (caller skips the folder screen straight to categories).
+## Otherwise returns [{key, label, count}] starting with __all__, then sorted
+## tags, and __untagged__ at the end if any item lacks non-empty tags.
+static func collect_tag_folders(items: Array) -> Array:
+	var tag_counts := {}
+	var untagged_count := 0
+	for item in items:
+		if not (item is Dictionary):
+			continue
+		var raw_tags: Variant = item.get("tags")
+		var seen_for_item := {}
+		if raw_tags is Array:
+			for raw_t in raw_tags:
+				if raw_t == null:
+					continue
+				var t := str(raw_t).strip_edges()
+				if not t.is_empty() and not seen_for_item.has(t):
+					seen_for_item[t] = true
+					tag_counts[t] = int(tag_counts.get(t, 0)) + 1
+		if seen_for_item.is_empty():
+			untagged_count += 1
+	if tag_counts.is_empty():
+		return []
+	var folders: Array = [{"key": "__all__", "label": "All assets", "count": items.size()}]
+	var sorted_tags: Array = tag_counts.keys()
+	sorted_tags.sort()
+	for t in sorted_tags:
+		folders.append({"key": t, "label": t, "count": int(tag_counts[t])})
+	if untagged_count > 0:
+		folders.append({"key": "__untagged__", "label": "Untagged", "count": untagged_count})
+	return folders
+
+
+## Filters items to those belonging to folder_key ("__all__", "__untagged__",
+## or a tag name).
+static func filter_items_by_folder(items: Array, folder_key: String) -> Array:
+	if folder_key.is_empty() or folder_key == "__all__":
+		return items.duplicate()
+	var out: Array = []
+	for item in items:
+		if not (item is Dictionary):
+			continue
+		var raw_tags: Variant = item.get("tags")
+		var clean_tags: Array = []
+		if raw_tags is Array:
+			for raw_t in raw_tags:
+				if raw_t != null:
+					var t := str(raw_t).strip_edges()
+					if not t.is_empty():
+						clean_tags.append(t)
+		if folder_key == "__untagged__":
+			if clean_tags.is_empty():
+				out.append(item)
+		elif clean_tags.has(folder_key):
+			out.append(item)
+	return out
+
+
+## Groups list items for the hierarchical ASSETS browser level.
+## Items with a non-empty group_id bucket together preserving first-seen order;
+## items without a group_id remain standalone 1-state asset entries.
+## Returns [{name, group_id, preview_url, states}].
+static func group_assets_for_browser(items: Array) -> Array:
+	var order: Array = []  # [{"grouped": bool, "key": String, "item": Dictionary}]
+	var buckets := {}
+	for item in items:
+		if not (item is Dictionary):
+			continue
+		var raw_gid: Variant = item.get("group_id")
+		var gid := "" if raw_gid == null else str(raw_gid).strip_edges()
+		if gid.is_empty():
+			order.append({"grouped": false, "item": item})
+		else:
+			if not buckets.has(gid):
+				buckets[gid] = []
+				order.append({"grouped": true, "key": gid})
+			buckets[gid].append(item)
+	var entries: Array = []
+	for slot in order:
+		var states: Array
+		var gid := ""
+		var asset_name := ""
+		if slot["grouped"]:
+			gid = slot["key"]
+			states = buckets[gid]
+			asset_name = _common_prefix_names(states)
+			if asset_name.is_empty():
+				for m in states:
+					var raw_n: Variant = m.get("name")
+					if raw_n != null and not str(raw_n).strip_edges().is_empty():
+						asset_name = str(raw_n).strip_edges()
+						break
+			if asset_name.is_empty():
+				asset_name = "Project " + gid.substr(0, 8)
+		else:
+			var item: Dictionary = slot["item"]
+			states = [item]
+			var raw_n: Variant = item.get("name")
+			asset_name = "(unnamed)" if raw_n == null or str(raw_n).strip_edges().is_empty() else str(raw_n)
+		var preview := ""
+		for st in states:
+			var raw_p: Variant = st.get("preview_url")
+			if raw_p != null and not str(raw_p).is_empty():
+				preview = str(raw_p)
+				break
+		entries.append({
+			"name": asset_name,
+			"group_id": gid,
+			"preview_url": preview,
+			"states": states,
+		})
+	return entries
+
+
+## Produces a human-readable label for an animation entry from display_name,
+## animation_type (stripping leading "custom-"), or description.
+static func clean_animation_label(anim: Dictionary) -> String:
+	var raw_dn: Variant = anim.get("display_name")
+	if raw_dn != null:
+		var dn := str(raw_dn).strip_edges()
+		if not dn.is_empty():
+			return dn
+	var raw_at: Variant = anim.get("animation_type")
+	if raw_at != null:
+		var at := str(raw_at)
+		if at.begins_with("custom-"):
+			at = at.substr(7)
+		at = at.strip_edges()
+		if not at.is_empty():
+			return at
+	var raw_desc: Variant = anim.get("description")
+	if raw_desc != null:
+		var desc := str(raw_desc).strip_edges()
+		if not desc.is_empty():
+			return desc
+	return "Animation"
+
+
+## Builds a Pixelorama AnimationTag name for a single pulled animation-direction.
+static func make_animation_tag_name(label: String, direction: String) -> String:
+	var base := label.strip_edges().replace(" ", "_")
+	if base.is_empty():
+		base = "anim"
+	if base.length() > 32:
+		base = base.substr(0, 32)
+	if not direction.is_empty() and direction != "unknown":
+		return base + "-" + direction
+	return base
+
+
+## Extracts ordered rotation/base-image entries [{direction, url}] from an asset
+## detail dict (checking rotation_urls, then storage_urls, then preview_url).
+static func extract_rotation_entries(detail: Dictionary) -> Array:
+	const CANONICAL_DIRS := [
+		"south", "west", "east", "north",
+		"south-east", "south-west", "north-east", "north-west",
+	]
+	for candidate in [detail.get("rotation_urls"), detail.get("storage_urls")]:
+		if not (candidate is Dictionary) or candidate.is_empty():
+			continue
+		var entries: Array = []
+		var used := {}
+		for dir in CANONICAL_DIRS:
+			if candidate.has(dir):
+				var raw_url: Variant = candidate[dir]
+				if raw_url is String and not raw_url.is_empty():
+					entries.append({"direction": dir, "url": raw_url})
+					used[dir] = true
+		var remaining: Array = []
+		for k in candidate.keys():
+			var ks := "" if k == null else str(k)
+			if not ks.is_empty() and not used.has(ks):
+				remaining.append(ks)
+		remaining.sort()
+		for dir in remaining:
+			var raw_url: Variant = candidate.get(dir)
+			if raw_url is String and not raw_url.is_empty():
+				entries.append({"direction": dir, "url": raw_url})
+		if not entries.is_empty():
+			return entries
+	var raw_prev: Variant = detail.get("preview_url")
+	if raw_prev is String and not raw_prev.is_empty():
+		return [{"direction": "south", "url": raw_prev}]
+	return []
+
+
+## Extracts selectable leaf items (Rotations/Base image + per-animation-direction)
+## from an asset detail response.
+static func extract_animation_leaves(detail: Dictionary, asset_id: String,
+		kind := "character") -> Array:
+	var leaves: Array = []
+	var rots := extract_rotation_entries(detail)
+	if not rots.is_empty():
+		var dirs_array: Array = []
+		var urls_array: Array = []
+		for r in rots:
+			dirs_array.append(r["direction"])
+			urls_array.append(r["url"])
+		var raw_size: Variant = detail.get("size")
+		leaves.append({
+			"kind": "rotations",
+			"label": "Base image" if (kind == "object" and rots.size() == 1) else "Rotations",
+			"direction": "",
+			"directions": dirs_array,
+			"tag_name": ROTATIONS_TAG,
+			"target": "rotations:%s:%s" % [kind, asset_id],
+			"frame_count": rots.size(),
+			"frame_urls": urls_array,
+			"preview_url": urls_array[0],
+			"size": raw_size if raw_size is Dictionary else {},
+		})
+	var raw_anims: Variant = detail.get("animations")
+	if raw_anims is Array:
+		for anim in raw_anims:
+			if not (anim is Dictionary):
+				continue
+			var raw_gid: Variant = anim.get("animation_group_id")
+			var group_id := "" if raw_gid == null else str(raw_gid)
+			var label := clean_animation_label(anim)
+			var raw_dirs: Variant = anim.get("directions")
+			if not (raw_dirs is Array):
+				continue
+			for dir_entry in raw_dirs:
+				if not (dir_entry is Dictionary):
+					continue
+				var raw_dir: Variant = dir_entry.get("direction")
+				var dir_name := "" if raw_dir == null else str(raw_dir)
+				var raw_frames: Variant = dir_entry.get("frames")
+				if not (raw_frames is Array) or raw_frames.is_empty():
+					var raw_stor: Variant = dir_entry.get("storage_urls")
+					if raw_stor is Dictionary:
+						raw_frames = raw_stor.get("frames")
+				var frame_urls: Array = []
+				if raw_frames is Array:
+					for u in raw_frames:
+						if u != null and not str(u).is_empty():
+							frame_urls.append(str(u))
+				var fcount := frame_urls.size() if not frame_urls.is_empty() \
+						else int(dir_entry.get("frame_count", anim.get("frame_count", 0)))
+				var target := ""
+				if group_id.is_empty():
+					if dir_name.is_empty():
+						target = "%s:%s" % [kind, asset_id]
+					else:
+						target = "%s:%s:%s" % [kind, asset_id, dir_name]
+				else:
+					target = "%s:%s:%s:%s" % [kind, asset_id, dir_name, group_id]
+				leaves.append({
+					"kind": "animation",
+					"label": label,
+					"direction": dir_name,
+					"tag_name": make_animation_tag_name(label, dir_name),
+					"target": target,
+					"animation_group_id": group_id,
+					"frame_count": fcount,
+					"frame_urls": frame_urls,
+					"preview_url": frame_urls[0] if not frame_urls.is_empty() else "",
+				})
+	return leaves
+
+
+## Plans rotations save-back directly from stored direction order (no spritesheet
+## layout fetch required — used for per-animation PNG pulls).
+static func direct_rotations_plan(marker: String, from: int, to: int,
+		directions: Array, canvas: Dictionary = {}) -> Dictionary:
+	var no := {"ok": false, "error": "", "jobs": []}
+	var parts := marker.split(":")
+	if parts.size() != 3 or parts[0] != "rotations" or str(parts[2]).is_empty():
+		no["error"] = "rotations marker is malformed (%s)" % marker
+		return no
+	var kind := str(parts[1])
+	var asset_id := str(parts[2])
+	if directions.is_empty():
+		no["error"] = "rotations direction list is empty"
+		return no
+	var span := to - from + 1
+	if span != directions.size():
+		no["error"] = "rotations frame count changed since the pull: the project tag has %d frames, expected %d directions" % [span, directions.size()]
+		return no
+	var jobs: Array = []
+	for i in range(directions.size()):
+		if directions[i] == null:
+			no["error"] = "unnamed rotation direction at index %d" % i
+			return no
+		var dir_name := str(directions[i])
+		if dir_name.is_empty():
+			no["error"] = "unnamed rotation direction at index %d" % i
+			return no
+		var target := "%s:%s" % [kind, asset_id] \
+				if (kind == "object" and (directions.size() == 1 or dir_name == "unknown")) \
+				else "%s:%s:%s" % [kind, asset_id, dir_name]
+		jobs.append({
+			"tag_name": ROTATIONS_TAG,
+			"direction": dir_name,
+			"target": target,
+			"canvas": canvas,
+			"from": from + i,
+			"to": from + i,
+			"frame_count": 1,
+		})
+	return {"ok": true, "error": "", "jobs": jobs}
+
+
+## Stitches an array of Images side-by-side into a horizontal strip (centered
+## inside uniform max cell dimensions). Returns null for empty/zero-size input.
+static func stitch_horizontal_strip(images: Array) -> Image:
+	if images.is_empty():
+		return null
+	var cell_w := 0
+	var cell_h := 0
+	for item in images:
+		if not (item is Image):
+			continue
+		cell_w = maxi(cell_w, item.get_width())
+		cell_h = maxi(cell_h, item.get_height())
+	if cell_w <= 0 or cell_h <= 0:
+		return null
+	var strip := Image.create_empty(cell_w * images.size(), cell_h, false, Image.FORMAT_RGBA8)
+	for i in range(images.size()):
+		if not (images[i] is Image):
+			continue
+		var img: Image = images[i].duplicate()
+		if img.get_format() != Image.FORMAT_RGBA8:
+			img.convert(Image.FORMAT_RGBA8)
+		@warning_ignore("integer_division")
+		var ox := (cell_w - img.get_width()) / 2
+		@warning_ignore("integer_division")
+		var oy := (cell_h - img.get_height()) / 2
+		strip.blit_rect(img, Rect2i(0, 0, img.get_width(), img.get_height()),
+				Vector2i(i * cell_w + ox, oy))
+	return strip

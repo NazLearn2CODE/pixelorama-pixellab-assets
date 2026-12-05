@@ -4,8 +4,8 @@
 
 [node name="PixelLabDialog" type="AcceptDialog"]
 title = "PixelLab"
-size = Vector2i(560, 440)
-min_size = Vector2i(500, 380)
+size = Vector2i(580, 460)
+min_size = Vector2i(500, 400)
 script = ExtResource("1_pixellab")
 
 [node name="Main" type="VBoxContainer" parent="."]
@@ -15,7 +15,35 @@ anchor_bottom = 1.0
 grow_horizontal = 2
 grow_vertical = 2
 
+[node name="NavRow" type="HBoxContainer" parent="Main"]
+layout_mode = 2
+
+[node name="BackButton" type="Button" parent="Main/NavRow"]
+unique_name_in_owner = true
+layout_mode = 2
+disabled = true
+text = "< Back"
+
+[node name="Breadcrumb" type="Label" parent="Main/NavRow"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "All assets"
+text_overrun_behavior = 3
+
+[node name="Refresh" type="Button" parent="Main/NavRow"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Refresh"
+
+[node name="KeyToggle" type="Button" parent="Main/NavRow"]
+unique_name_in_owner = true
+layout_mode = 2
+toggle_mode = true
+text = "Key"
+
 [node name="KeyRow" type="HBoxContainer" parent="Main"]
+unique_name_in_owner = true
 layout_mode = 2
 
 [node name="SecretKey" type="LineEdit" parent="Main/KeyRow"]
@@ -29,44 +57,34 @@ unique_name_in_owner = true
 layout_mode = 2
 text = "Save key"
 
-[node name="ListRow" type="HBoxContainer" parent="Main"]
-layout_mode = 2
-
-[node name="Category" type="OptionButton" parent="Main/ListRow"]
-unique_name_in_owner = true
-layout_mode = 2
-size_flags_horizontal = 3
-
-[node name="Refresh" type="Button" parent="Main/ListRow"]
-unique_name_in_owner = true
-layout_mode = 2
-text = "Refresh"
-
 [node name="Assets" type="ItemList" parent="Main"]
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_vertical = 3
+fixed_icon_size = Vector2i(48, 48)
 
 [node name="Status" type="Label" parent="Main"]
 unique_name_in_owner = true
 layout_mode = 2
-autowrap_mode = 2
 text = ""
+autowrap_mode = 2
 
 [node name="ActionRow" type="HBoxContainer" parent="Main"]
+unique_name_in_owner = true
+visible = false
 layout_mode = 2
 
-[node name="PullAseprite" type="Button" parent="Main/ActionRow"]
+[node name="PullAnimation" type="Button" parent="Main/ActionRow"]
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_horizontal = 3
-text = "Pull as Aseprite (tagged)"
+text = "Pull Animation"
 
 [node name="PullSheet" type="Button" parent="Main/ActionRow"]
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_horizontal = 3
-text = "Pull as sheet layer"
+text = "Pull as Sheet Layer"
 
 [node name="SaveRow" type="HBoxContainer" parent="Main"]
 layout_mode = 2
@@ -80,31 +98,38 @@ size_flags_horizontal = 3
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_horizontal = 3
-text = "Save edits back"
+text = "Save back"
 
-[node name="SaveAll" type="Button" parent="Main/SaveRow"]
+[node name="UndoSave" type="Button" parent="Main/SaveRow"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Undo"
+
+[node name="MoreToggle" type="Button" parent="Main/SaveRow"]
+unique_name_in_owner = true
+layout_mode = 2
+toggle_mode = true
+text = "More"
+
+[node name="MoreRow" type="HBoxContainer" parent="Main"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+
+[node name="SaveAll" type="Button" parent="Main/MoreRow"]
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_horizontal = 3
 text = "Save all back"
 
-[node name="SyncRow" type="HBoxContainer" parent="Main"]
-layout_mode = 2
-
-[node name="UndoSave" type="Button" parent="Main/SyncRow"]
+[node name="PublishGif" type="Button" parent="Main/MoreRow"]
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_horizontal = 3
-text = "Undo last save"
+text = "Publish GIF"
 
-[node name="PublishGif" type="Button" parent="Main/SyncRow"]
+[node name="UploadFrame" type="Button" parent="Main/MoreRow"]
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_horizontal = 3
-text = "Publish tag as GIF (gallery)"
-
-[node name="UploadFrame" type="Button" parent="Main/SyncRow"]
-unique_name_in_owner = true
-layout_mode = 2
-size_flags_horizontal = 3
-text = "Upload frame (max 256px)"
+text = "Upload frame"
