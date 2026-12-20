@@ -1,7 +1,9 @@
 extends AcceptDialog
 ## PixelLab asset browser — hierarchical drill-down across folders, categories,
-## assets, states, and per-animation directions; pulls native-dimension PNG
-## frames into Pixelorama projects or sheet layers, and saves edits back.
+## assets, states, and per-animation directions; every list is sorted
+## alphabetically and filtered by a Pixelorama-style fuzzy search box; pulls
+## native-dimension PNG frames into Pixelorama projects or sheet layers, and
+## saves edits back.
 
 const API := preload("res://src/Extensions/PixelLabAssets/PixelLabAPI.gd")
 const Util := preload("res://src/Extensions/PixelLabAssets/PixelLabUtil.gd")
@@ -35,6 +37,15 @@ var _current_category := "characters"
 var _current_asset_group := {}
 var _current_state := {}
 var _skipped_states_level := false
+var _state_leaves: Array = []  # sorted leaves of the open state (re-filter source)
+var _state_asset_id := ""
+var _state_asset_name := ""
+var _state_state_name := ""
+var _query_by_level := {}  # NavLevel -> search text typed on that level
+var _syncing_query := false
+var _rows_hidden := 0
+var _status_is_search := false
+var _thumb_cache := {}  # preview url md5 -> ImageTexture (session)
 var _touch_pressed := false
 var _touch_dragging := false
 var _touch_start_pos := Vector2.ZERO
@@ -53,6 +64,7 @@ var _last_tap_msec := 0
 @onready var key_row: HBoxContainer = %KeyRow
 @onready var secret_key_edit: LineEdit = %SecretKey
 @onready var save_key_button: Button = %SaveKey
+@onready var search_edit: LineEdit = %Search
 @onready var asset_list: ItemList = %Assets
 @onready var status_label: Label = %Status
 @onready var action_row: HBoxContainer = %ActionRow
@@ -79,6 +91,7 @@ func _ready() -> void:
 	more_toggle_button.toggled.connect(func(pressed: bool) -> void: more_row.visible = pressed)
 	back_button.pressed.connect(_on_back_pressed)
 	refresh_button.pressed.connect(_refresh)
+	search_edit.text_changed.connect(_on_search_edited)
 	asset_list.gui_input.connect(_on_asset_list_gui_input)
 	asset_list.item_activated.connect(_on_asset_item_activated)
 	pull_animation_button.pressed.connect(_on_pull_animation_pressed)
@@ -174,6 +187,7 @@ func _on_save_key_pressed() -> void:
 
 
 func _set_status(text: String, is_error := false) -> void:
+	_status_is_search = false
 	if is_error:
 		status_label.add_theme_color_override("font_color", Color.ORANGE_RED)
 	else:
@@ -183,6 +197,7 @@ func _set_status(text: String, is_error := false) -> void:
 
 func _set_busy(busy: bool) -> void:
 	_busy = busy
+	search_edit.editable = not busy
 	for button: Button in [refresh_button, upload_button, save_key_button,
 			key_toggle_button, more_toggle_button]:
 		button.disabled = busy
@@ -263,6 +278,8 @@ func _refresh() -> void:
 		return
 	_list_generation += 1
 	asset_list.clear()
+	_query_by_level.clear()
+	_set_search_text("")
 	_set_busy(true)
 	_set_status("Loading library...")
 	var chars_res := await _list_all_category("characters")
@@ -321,14 +338,14 @@ func _render_current_level() -> void:
 	_list_generation += 1
 	var gen := _list_generation
 	asset_list.clear()
+	_rows_hidden = 0
 	_update_nav_controls()
 	match _nav_level:
 		NavLevel.FOLDERS:
 			var all_items: Array = _data_by_category["characters"] + _data_by_category["objects"]
 			var folders: Array = Util.collect_tag_folders(all_items)
 			for f in folders:
-				var idx := asset_list.add_item("%s  (%d)" % [f["label"], int(f["count"])])
-				asset_list.set_item_metadata(idx, {
+				_add_row("%s  (%d)" % [f["label"], int(f["count"])], {
 					"kind": "folder",
 					"key": str(f["key"]),
 					"label": str(f["label"]),
@@ -344,39 +361,31 @@ func _render_current_level() -> void:
 			var obj_text := "Objects  (%d)" % obj_groups.size() \
 					if obj_groups.size() == objs.size() \
 					else "Objects  (%d, %d states)" % [obj_groups.size(), objs.size()]
-			var c_idx := asset_list.add_item(char_text)
-			asset_list.set_item_metadata(c_idx, {"kind": "category", "category": "characters"})
-			var o_idx := asset_list.add_item(obj_text)
-			asset_list.set_item_metadata(o_idx, {"kind": "category", "category": "objects"})
+			_add_row(char_text, {"kind": "category", "category": "characters"})
+			_add_row(obj_text, {"kind": "category", "category": "objects"})
 		NavLevel.ASSETS:
 			var filtered := Util.filter_items_by_folder(
 					_data_by_category.get(_current_category, []), _current_folder)
-			var groups := Util.group_assets_for_browser(filtered)
+			var groups := Util.sort_asset_groups(Util.group_assets_for_browser(filtered))
 			for grp in groups:
 				var states: Array = grp.get("states", [])
 				var label: String = str(grp.get("name", "(unnamed)"))
 				if states.size() > 1:
 					label = "%s  (%d states)" % [label, states.size()]
-				var idx := asset_list.add_item(label)
-				asset_list.set_item_metadata(idx, {"kind": "asset_group", "group": grp})
-				var preview := str(grp.get("preview_url", ""))
-				if not preview.is_empty():
-					_thumbnails_pending += 1
-					_fetch_thumbnail(gen, idx, preview)
+				_add_row(label, {"kind": "asset_group", "group": grp},
+						str(grp.get("preview_url", "")))
 		NavLevel.STATES:
-			var states: Array = _current_asset_group.get("states", [])
+			var states: Array = Util.sort_states(_current_asset_group.get("states", []))
 			var pending: Array = []
 			for st in states:
 				var asset_id := str(st.get("id", ""))
 				if _state_name_cache.has(asset_id):
 					st["state_name"] = _state_name_cache[asset_id]
-				var idx := asset_list.add_item(_format_state_row(st))
-				asset_list.set_item_metadata(idx, {"kind": "state", "item": st})
 				var raw_prev: Variant = st.get("preview_url")
 				var preview := "" if raw_prev == null else str(raw_prev)
-				if not preview.is_empty():
-					_thumbnails_pending += 1
-					_fetch_thumbnail(gen, idx, preview)
+				var idx := _add_row(_format_state_row(st), {"kind": "state", "item": st}, preview)
+				if idx < 0:
+					continue  # hidden by the search; fetched when it is shown
 				var raw_state: Variant = st.get("state_name")
 				var state_label := "" if raw_state == null else str(raw_state)
 				var raw_gid: Variant = st.get("group_id")
@@ -386,16 +395,56 @@ func _render_current_level() -> void:
 				elif not gid.is_empty():
 					pending.append([idx, st])
 			if not pending.is_empty():
-				_complete_state_names(gen, pending)
+				_resort_after_labels(gen, pending)
 	_update_action_buttons()
+	_search_status()
+
+
+## Adds one browser row unless the search box filters it out. Returns the row
+## index, or -1 when the query hides the row (no thumbnail is fetched for it).
+func _add_row(text: String, meta: Dictionary, preview_url := "") -> int:
+	if not Util.search_matches(text, search_edit.text):
+		_rows_hidden += 1
+		return -1
+	var idx := asset_list.add_item(text)
+	asset_list.set_item_metadata(idx, meta)
+	if not preview_url.is_empty():
+		_thumbnails_pending += 1
+		_fetch_thumbnail(_list_generation, idx, preview_url)
+	return idx
+
+
+## While a search is active the status line reports how many of the level's
+## rows match; once the query is cleared, a search status gives way to a
+## plain count (other status texts are left alone).
+func _search_status() -> void:
+	var q := search_edit.text.strip_edges()
+	if q.is_empty():
+		if _status_is_search:
+			if _nav_level == NavLevel.ANIMATIONS and asset_list.item_count > 0:
+				_set_status("Select an animation to pull (%d available)." % asset_list.item_count)
+			else:
+				_set_status("Showing all %d rows." % asset_list.item_count)
+		return
+	if asset_list.item_count == 0:
+		_set_status("No matches for \"%s\"." % q)
+	else:
+		_set_status("%d of %d match \"%s\"" %
+				[asset_list.item_count, asset_list.item_count + _rows_hidden, q])
+	_status_is_search = true
+
+
+## Rows whose state label arrived late from a detail fetch were rendered
+## under their fallback label; re-render once so the list stays sorted.
+func _resort_after_labels(gen: int, pending: Array) -> void:
+	if await _complete_state_names(gen, pending) and gen == _list_generation:
+		_render_current_level()
 
 
 func _format_state_row(item: Dictionary) -> String:
-	var raw_state: Variant = item.get("state_name")
-	var state_label := "" if raw_state == null else str(raw_state)
-	var raw_name: Variant = item.get("name")
-	var name_label := "(unnamed)" if raw_name == null or str(raw_name).is_empty() else str(raw_name)
-	var label: String = state_label if not state_label.is_empty() else name_label
+	var label: String = Util.state_row_label(item)
+	if label.is_empty():
+		label = "(unnamed)"
 	var raw_size: Variant = item.get("size")
 	var size_info: Dictionary = raw_size if raw_size is Dictionary else {}
 	var dims := "%dx%d" % [int(size_info.get("width", 0)), int(size_info.get("height", 0))] \
@@ -415,10 +464,13 @@ func _relabel_row(idx: int, item: Dictionary) -> void:
 	asset_list.set_item_text(idx, _format_state_row(item))
 
 
-func _complete_state_names(gen: int, pending: Array) -> void:
+## Resolves the state label of rows whose list summary carried none, one
+## detail fetch each. Returns true when at least one row was relabeled.
+func _complete_state_names(gen: int, pending: Array) -> bool:
+	var relabeled := false
 	for pair in pending:
 		if gen != _list_generation:
-			return
+			return relabeled
 		var idx: int = pair[0]
 		var item: Dictionary = pair[1]
 		var asset_id := str(item.get("id", ""))
@@ -437,12 +489,45 @@ func _complete_state_names(gen: int, pending: Array) -> void:
 			detail_json = d.json
 			_detail_cache[cache_key] = detail_json
 		if gen != _list_generation:
-			return
+			return relabeled
 		var detail_state: Variant = detail_json.get("state_name")
 		if detail_state != null and not str(detail_state).is_empty():
 			item["state_name"] = str(detail_state)
 			_state_name_cache[asset_id] = str(detail_state)
 			_relabel_row(idx, item)
+			relabeled = true
+	return relabeled
+
+
+## Sets the search box programmatically: the text_changed this raises must
+## not count as the user typing (no re-filter, nothing remembered).
+func _set_search_text(text: String) -> void:
+	_syncing_query = true
+	search_edit.text = text
+	_syncing_query = false
+
+
+## Drill-in: the level being entered starts unfiltered. The query typed on
+## the level being left is already remembered by _on_search_edited, so Back
+## can restore it.
+func _enter_level_clearing_search(level: NavLevel) -> void:
+	_query_by_level[level] = ""
+	_set_search_text("")
+
+
+## Back: bring back the query that was typed on the level being returned to.
+func _restore_search_for(level: NavLevel) -> void:
+	_set_search_text(str(_query_by_level.get(level, "")))
+
+
+func _on_search_edited(text: String) -> void:
+	if _syncing_query:
+		return
+	_query_by_level[_nav_level] = text
+	if _nav_level == NavLevel.ANIMATIONS:
+		_fill_animation_rows()
+	else:
+		_render_current_level()
 
 
 func _open_state_animations(state_item: Dictionary) -> void:
@@ -470,69 +555,75 @@ func _open_state_animations(state_item: Dictionary) -> void:
 		state_item["state_name"] = str(detail_state)
 		_state_name_cache[asset_id] = str(detail_state)
 	_nav_level = NavLevel.ANIMATIONS
-	_list_generation += 1
-	var gen := _list_generation
-	asset_list.clear()
-	_reset_touch_scroll(true)
-	_last_tap_index = -1
+	_enter_level_clearing_search(NavLevel.ANIMATIONS)
 	_update_nav_controls()
 	var kind := "character" if _current_category == "characters" else "object"
-	var leaves := Util.extract_animation_leaves(detail, asset_id, kind)
 	var raw_aname: Variant = state_item.get("name", detail.get("name", "Asset"))
-	var asset_name := "Asset" if raw_aname == null or str(raw_aname).is_empty() else str(raw_aname)
+	_state_asset_id = asset_id
+	_state_asset_name = "Asset" if raw_aname == null or str(raw_aname).is_empty() else str(raw_aname)
 	var raw_sname: Variant = state_item.get("state_name", detail.get("state_name"))
-	var state_name := "" if raw_sname == null else str(raw_sname)
-	for leaf in leaves:
-		var text := ""
-		if leaf["kind"] == "rotations":
-			var sz: Dictionary = leaf.get("size", {}) if leaf.get("size") is Dictionary else {}
-			var dims := "%dx%d" % [int(sz.get("width", 0)), int(sz.get("height", 0))] \
-					if not sz.is_empty() and int(sz.get("width", 0)) > 0 else ""
-			if leaf["label"] == "Base image":
-				text = "Base image  [%s]" % dims if not dims.is_empty() else "Base image"
-			else:
-				text = "Rotations  [%s, %d dir]" % [dims, int(leaf["frame_count"])] \
-						if not dims.is_empty() else "Rotations  [%d dir]" % int(leaf["frame_count"])
+	_state_state_name = "" if raw_sname == null else str(raw_sname)
+	_state_leaves = Util.sort_animation_leaves(
+			Util.extract_animation_leaves(detail, asset_id, kind))
+	_fill_animation_rows()
+	if search_edit.text.strip_edges().is_empty():
+		if _state_leaves.is_empty():
+			_set_status("No animations or rotations found for this state.")
 		else:
-			if str(leaf["direction"]).is_empty():
-				text = "%s  [%df]" % [leaf["label"], int(leaf["frame_count"])]
-			else:
-				text = "%s — %s  [%df]" % [leaf["label"], leaf["direction"], int(leaf["frame_count"])]
+			_set_status("Select an animation to pull (%d available)." % _state_leaves.size())
+
+
+## (Re)fills the list with the open state's animation rows: sorted, and
+## reduced to the rows the search box matches.
+func _fill_animation_rows() -> void:
+	_list_generation += 1
+	_reset_touch_scroll(true)
+	_last_tap_index = -1
+	asset_list.clear()
+	_rows_hidden = 0
+	for leaf in _state_leaves:
 		var leaf_meta: Dictionary = leaf.duplicate()
 		leaf_meta["category"] = _current_category
-		leaf_meta["asset_id"] = asset_id
-		leaf_meta["asset_name"] = asset_name
-		leaf_meta["state_name"] = state_name
-		var idx := asset_list.add_item(text)
-		asset_list.set_item_metadata(idx, leaf_meta)
-		var preview := str(leaf_meta.get("preview_url", ""))
-		if not preview.is_empty():
-			_thumbnails_pending += 1
-			_fetch_thumbnail(gen, idx, preview)
+		leaf_meta["asset_id"] = _state_asset_id
+		leaf_meta["asset_name"] = _state_asset_name
+		leaf_meta["state_name"] = _state_state_name
+		_add_row(_format_leaf_row(leaf_meta), leaf_meta, str(leaf_meta.get("preview_url", "")))
 	_update_action_buttons()
-	if leaves.is_empty():
-		_set_status("No animations or rotations found for this state.")
-	else:
-		_set_status("Select an animation to pull (%d available)." % leaves.size())
+	_search_status()
+
+
+## Row text of an animation or rotations leaf.
+func _format_leaf_row(leaf: Dictionary) -> String:
+	if leaf["kind"] == "rotations":
+		var sz: Dictionary = leaf.get("size", {}) if leaf.get("size") is Dictionary else {}
+		var dims := "%dx%d" % [int(sz.get("width", 0)), int(sz.get("height", 0))] \
+				if not sz.is_empty() and int(sz.get("width", 0)) > 0 else ""
+		if leaf["label"] == "Base image":
+			return "Base image  [%s]" % dims if not dims.is_empty() else "Base image"
+		return "Rotations  [%s, %d dir]" % [dims, int(leaf["frame_count"])] \
+				if not dims.is_empty() else "Rotations  [%d dir]" % int(leaf["frame_count"])
+	if str(leaf["direction"]).is_empty():
+		return "%s  [%df]" % [leaf["label"], int(leaf["frame_count"])]
+	return "%s — %s  [%df]" % [leaf["label"], leaf["direction"], int(leaf["frame_count"])]
 
 
 func _on_back_pressed() -> void:
 	if _busy:
 		return
+	if _nav_level == NavLevel.FOLDERS \
+			or (_nav_level == NavLevel.CATEGORIES and not _has_folders):
+		return
 	match _nav_level:
 		NavLevel.ANIMATIONS:
 			_nav_level = NavLevel.ASSETS if _skipped_states_level else NavLevel.STATES
-			_render_current_level()
 		NavLevel.STATES:
 			_nav_level = NavLevel.ASSETS
-			_render_current_level()
 		NavLevel.ASSETS:
 			_nav_level = NavLevel.CATEGORIES
-			_render_current_level()
 		NavLevel.CATEGORIES:
-			if _has_folders:
-				_nav_level = NavLevel.FOLDERS
-				_render_current_level()
+			_nav_level = NavLevel.FOLDERS
+	_restore_search_for(_nav_level)
+	_render_current_level()
 
 
 func _on_asset_item_selected(index: int) -> void:
@@ -543,11 +634,13 @@ func _on_asset_item_selected(index: int) -> void:
 		return
 	match str(meta.get("kind", "")):
 		"folder":
+			_enter_level_clearing_search(NavLevel.CATEGORIES)
 			_current_folder = str(meta.get("key", "__all__"))
 			_current_folder_label = str(meta.get("label", ""))
 			_nav_level = NavLevel.CATEGORIES
 			_render_current_level()
 		"category":
+			_enter_level_clearing_search(NavLevel.ASSETS)
 			_current_category = str(meta.get("category", "characters"))
 			_nav_level = NavLevel.ASSETS
 			_render_current_level()
@@ -561,6 +654,7 @@ func _on_asset_item_selected(index: int) -> void:
 				await _open_state_animations(_current_state)
 			else:
 				_skipped_states_level = false
+				_enter_level_clearing_search(NavLevel.STATES)
 				_nav_level = NavLevel.STATES
 				_render_current_level()
 		"state":
@@ -682,7 +776,27 @@ func _on_asset_item_activated(index: int) -> void:
 
 
 func _fetch_thumbnail(gen: int, idx: int, url: String) -> void:
-	# Disk cache first: same preview never refetches within/between sessions.
+	# Session memory cache first: re-filtering a long list must not re-decode.
+	var cache_key := url.md5_text()
+	var texture: Texture2D = null
+	if _thumb_cache.has(cache_key):
+		texture = _thumb_cache[cache_key]
+	else:
+		texture = await _load_thumbnail(url)
+		if texture != null:
+			_thumb_cache[cache_key] = texture
+	_thumbnails_pending = maxi(0, _thumbnails_pending - 1)
+	if texture == null or gen != _list_generation:
+		return  # the list was refreshed meanwhile; discard stale result
+	if idx >= asset_list.item_count:
+		return
+	asset_list.set_item_icon(idx, texture)
+
+
+## Decodes a preview PNG — disk cache first (the same preview is never
+## refetched between sessions), then the auth-free CDN — into a THUMB_SIZE
+## texture. Null when nothing could be loaded.
+func _load_thumbnail(url: String) -> Texture2D:
 	var cache_path := "user://pixellab_cache/%s.png" % url.md5_text()
 	var bytes := PackedByteArray()
 	if FileAccess.file_exists(cache_path):
@@ -697,18 +811,13 @@ func _fetch_thumbnail(gen: int, idx: int, url: String) -> void:
 			if cache_file != null:
 				cache_file.store_buffer(bytes)
 				cache_file.close()
-	_thumbnails_pending = maxi(0, _thumbnails_pending - 1)
-	if gen != _list_generation:
-		return  # the list was refreshed meanwhile; discard stale result
 	if bytes.is_empty():
-		return
+		return null
 	var image := Image.new()
 	if image.load_png_from_buffer(bytes) != OK:
-		return
-	if idx >= asset_list.item_count:
-		return
+		return null
 	image.resize(THUMB_SIZE, THUMB_SIZE, Image.INTERPOLATE_NEAREST)
-	asset_list.set_item_icon(idx, ImageTexture.create_from_image(image))
+	return ImageTexture.create_from_image(image)
 
 
 func _selected_asset() -> Dictionary:

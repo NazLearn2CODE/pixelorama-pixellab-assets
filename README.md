@@ -28,6 +28,12 @@ You now have a new item at the bottom of the **Project** menu:
 
 ## How to use
 
+- **Find things fast (v1.2.0):** every list is sorted A→Z, and the **Search**
+  box above the list filters whatever you are looking at as you type —
+  assets, the states of an asset, or the animations inside a state. Letters
+  must appear in order, gaps allowed, exactly like Pixelorama's own search
+  (`wlk` finds `walk — south`). Going **< Back** brings back the filter you
+  typed on that screen.
 - **Pull an asset:** open **Project → PixelLab Assets**, paste your secret
   key, click **Save key**, then **Refresh**. Pick an asset and click
   **Pull as Aseprite (tagged)** — it opens as its own project with all

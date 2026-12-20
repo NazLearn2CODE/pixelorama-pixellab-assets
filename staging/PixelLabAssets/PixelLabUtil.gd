@@ -3,6 +3,12 @@ extends RefCounted
 ## so it stays testable headless (src/pixellab_utiltest.gd).
 
 const ROTATIONS_TAG := "rotations"
+## PixelLab's rotation direction order; also the tie-break for browser rows
+## that share an animation name.
+const DIRECTION_ORDER := [
+	"south", "west", "east", "north",
+	"south-east", "south-west", "north-east", "north-west",
+]
 
 
 ## Maps aseprite tag names to /save-to-asset targets from an asset detail
@@ -300,7 +306,7 @@ static func collect_tag_folders(items: Array) -> Array:
 		return []
 	var folders: Array = [{"key": "__all__", "label": "All assets", "count": items.size()}]
 	var sorted_tags: Array = tag_counts.keys()
-	sorted_tags.sort()
+	sorted_tags.sort_custom(name_before)
 	for t in sorted_tags:
 		folders.append({"key": t, "label": t, "count": int(tag_counts[t])})
 	if untagged_count > 0:
@@ -389,6 +395,94 @@ static func group_assets_for_browser(items: Array) -> Array:
 	return entries
 
 
+## Alphabetical order shared by every browser list: natural (2 before 10) and
+## case-insensitive. Comparator form for Array.sort_custom.
+static func name_before(a: String, b: String) -> bool:
+	return a.naturalnocasecmp_to(b) < 0
+
+
+## Stable alphabetical sort by the String key() returns. Rows with equal keys
+## keep their incoming order — Godot's sort_custom is not stable, so the
+## original index is the last tie-break.
+static func sorted_by_key(items: Array, key: Callable) -> Array:
+	var keyed: Array = []
+	for i in range(items.size()):
+		keyed.append([str(key.call(items[i])), i, items[i]])
+	keyed.sort_custom(_keyed_before)
+	var out: Array = []
+	for entry in keyed:
+		out.append(entry[2])
+	return out
+
+
+static func _keyed_before(a: Array, b: Array) -> bool:
+	var order: int = str(a[0]).naturalnocasecmp_to(str(b[0]))
+	return order < 0 if order != 0 else int(a[1]) < int(b[1])
+
+
+## Assets level: groups A→Z by display name.
+static func sort_asset_groups(groups: Array) -> Array:
+	return sorted_by_key(groups, func(g: Dictionary) -> String: return str(g.get("name", "")))
+
+
+## The label a state row shows: its state_name, else the asset's own name.
+static func state_row_label(item: Dictionary) -> String:
+	var raw_state: Variant = item.get("state_name")
+	var state_label := "" if raw_state == null else str(raw_state)
+	if not state_label.is_empty():
+		return state_label
+	var raw_name: Variant = item.get("name")
+	return "" if raw_name == null else str(raw_name)
+
+
+## States level: A→Z by the label the row shows.
+static func sort_states(states: Array) -> Array:
+	return sorted_by_key(states, state_row_label)
+
+
+## Position of a direction in PixelLab's rotation order; directions outside
+## that order rank after every listed one.
+static func direction_rank(direction: String) -> int:
+	var rank := DIRECTION_ORDER.find(direction)
+	return rank if rank >= 0 else DIRECTION_ORDER.size()
+
+
+## Animation level: the Rotations / Base image leaf stays first (the pinned
+## row, like "All assets"); animation leaves follow A→Z by label, and leaves
+## sharing a label keep the rotation direction order.
+static func sort_animation_leaves(leaves: Array) -> Array:
+	var pinned: Array = []
+	var keyed: Array = []
+	for leaf in leaves:
+		if str(leaf.get("kind", "")) == "rotations":
+			pinned.append(leaf)
+		else:
+			keyed.append([str(leaf.get("label", "")),
+					direction_rank(str(leaf.get("direction", ""))), keyed.size(), leaf])
+	keyed.sort_custom(_leaf_before)
+	var out: Array = pinned.duplicate()
+	for entry in keyed:
+		out.append(entry[3])
+	return out
+
+
+static func _leaf_before(a: Array, b: Array) -> bool:
+	var order: int = str(a[0]).naturalnocasecmp_to(str(b[0]))
+	if order != 0:
+		return order < 0
+	if int(a[1]) != int(b[1]):
+		return int(a[1]) < int(b[1])
+	return int(a[2]) < int(b[2])
+
+
+## Browser search, Pixelorama-style: the query's letters must appear in order
+## (gaps allowed), case-insensitive — the rule of Preferences' search and
+## Project Properties' "Filter by name". An empty query matches everything.
+static func search_matches(row_text: String, query: String) -> bool:
+	var q := query.strip_edges()
+	return q.is_empty() or q.is_subsequence_ofn(row_text)
+
+
 ## Produces a human-readable label for an animation entry from display_name,
 ## animation_type (stripping leading "custom-"), or description.
 static func clean_animation_label(anim: Dictionary) -> String:
@@ -428,16 +522,12 @@ static func make_animation_tag_name(label: String, direction: String) -> String:
 ## Extracts ordered rotation/base-image entries [{direction, url}] from an asset
 ## detail dict (checking rotation_urls, then storage_urls, then preview_url).
 static func extract_rotation_entries(detail: Dictionary) -> Array:
-	const CANONICAL_DIRS := [
-		"south", "west", "east", "north",
-		"south-east", "south-west", "north-east", "north-west",
-	]
 	for candidate in [detail.get("rotation_urls"), detail.get("storage_urls")]:
 		if not (candidate is Dictionary) or candidate.is_empty():
 			continue
 		var entries: Array = []
 		var used := {}
-		for dir in CANONICAL_DIRS:
+		for dir in DIRECTION_ORDER:
 			if candidate.has(dir):
 				var raw_url: Variant = candidate[dir]
 				if raw_url is String and not raw_url.is_empty():

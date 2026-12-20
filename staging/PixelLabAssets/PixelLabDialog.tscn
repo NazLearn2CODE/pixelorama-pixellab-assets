@@ -1,10 +1,11 @@
-[gd_scene load_steps=2 format=3]
+[gd_scene load_steps=3 format=3]
 
 [ext_resource type="Script" path="res://src/Extensions/PixelLabAssets/PixelLabDialog.gd" id="1_pixellab"]
+[ext_resource type="Texture2D" uid="uid://fvgl2kl81v0h" path="res://assets/graphics/misc/search.svg" id="2_search"]
 
 [node name="PixelLabDialog" type="AcceptDialog"]
 title = "PixelLab"
-size = Vector2i(580, 460)
+size = Vector2i(640, 540)
 min_size = Vector2i(500, 400)
 script = ExtResource("1_pixellab")
 
@@ -41,6 +42,13 @@ unique_name_in_owner = true
 layout_mode = 2
 toggle_mode = true
 text = "Key"
+
+[node name="Search" type="LineEdit" parent="Main"]
+unique_name_in_owner = true
+layout_mode = 2
+placeholder_text = "Search"
+clear_button_enabled = true
+right_icon = ExtResource("2_search")
 
 [node name="KeyRow" type="HBoxContainer" parent="Main"]
 unique_name_in_owner = true
