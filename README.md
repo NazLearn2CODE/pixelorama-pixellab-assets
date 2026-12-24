@@ -34,6 +34,12 @@ You now have a new item at the bottom of the **Project** menu:
   must appear in order, gaps allowed, exactly like Pixelorama's own search
   (`wlk` finds `walk — south`). Going **< Back** brings back the filter you
   typed on that screen.
+- **Keyboard doesn't appear on Android (v1.2.1):** some tablets (seen on a
+  One UI 8 / Android 16 Samsung) occasionally swallow the keyboard request
+  the moment you tap a text box. The extension now checks that the keyboard
+  really appeared, asks again, and resets it once; if it still fails, the
+  status line tells you what to do (tap the keyboard icon in the bottom bar
+  and pick your keyboard again).
 - **Pull an asset:** open **Project → PixelLab Assets**, paste your secret
   key, click **Save key**, then **Refresh**. Pick an asset and click
   **Pull as Aseprite (tagged)** — it opens as its own project with all

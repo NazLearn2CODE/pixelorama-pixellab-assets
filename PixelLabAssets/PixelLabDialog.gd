@@ -17,6 +17,9 @@ const SCROLL_DEADZONE := 12.0
 const SCROLL_DECEL := 8.0
 const SCROLL_MIN_VELOCITY := 15.0
 const DOUBLE_TAP_MS := 400
+const KB_PROBE_DELAY := 0.35  # seconds between keyboard-height checks
+const KB_PROBES := 3  # checks before forcing a hide + show reset
+const KB_RESET_DELAY := 0.25
 
 enum NavLevel { FOLDERS, CATEGORIES, ASSETS, STATES, ANIMATIONS }
 
@@ -56,6 +59,9 @@ var _scroll_velocity := 0.0
 var _scroll_decelerating := false
 var _last_tap_index := -1
 var _last_tap_msec := 0
+var _kb_watch_id := 0  # bumping it cancels the keyboard watch already running
+var _keyboard_requests := 0  # keyboard show requests issued by the watch
+var _keyboard_resets := 0  # hide + show resets issued by the watch
 
 @onready var back_button: Button = %BackButton
 @onready var breadcrumb_label: Label = %Breadcrumb
@@ -92,6 +98,10 @@ func _ready() -> void:
 	back_button.pressed.connect(_on_back_pressed)
 	refresh_button.pressed.connect(_refresh)
 	search_edit.text_changed.connect(_on_search_edited)
+	for edit: LineEdit in [search_edit, secret_key_edit]:
+		edit.focus_entered.connect(_on_text_edit_focus_entered.bind(edit))
+		edit.editing_toggled.connect(_on_text_edit_editing_toggled.bind(edit))
+		edit.gui_input.connect(_on_text_edit_gui_input.bind(edit))
 	asset_list.gui_input.connect(_on_asset_list_gui_input)
 	asset_list.item_activated.connect(_on_asset_item_activated)
 	pull_animation_button.pressed.connect(_on_pull_animation_pressed)
@@ -197,6 +207,8 @@ func _set_status(text: String, is_error := false) -> void:
 
 func _set_busy(busy: bool) -> void:
 	_busy = busy
+	if busy and search_edit.has_focus():
+		search_edit.release_focus()  # one hide now, no keyboard popping back when busy ends
 	search_edit.editable = not busy
 	for button: Button in [refresh_button, upload_button, save_key_button,
 			key_toggle_button, more_toggle_button]:
@@ -528,6 +540,92 @@ func _on_search_edited(text: String) -> void:
 		_fill_animation_rows()
 	else:
 		_render_current_level()
+
+
+## Android's IME (seen on a One UI 8 / Android 16 tablet) drops showSoftInput
+## requests while its insets leash is mid-animation: the box takes focus, Godot
+## asks for the keyboard, and nothing is drawn until the IME is reset. Every
+## path that makes a text box ask for the keyboard restarts a watch on the
+## keyboard height that asks again; the newest watch cancels the previous one.
+func _on_text_edit_focus_entered(edit: LineEdit) -> void:
+	_assure_keyboard(edit)
+
+
+func _on_text_edit_editing_toggled(editing: bool, edit: LineEdit) -> void:
+	if editing:
+		_assure_keyboard(edit)
+
+
+func _on_text_edit_gui_input(event: InputEvent, edit: LineEdit) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_LEFT and not mb.pressed:
+			_assure_keyboard(edit)
+	elif event is InputEventScreenTouch:
+		if not (event as InputEventScreenTouch).pressed:
+			_assure_keyboard(edit)
+
+
+## `probe` (tests only) replaces the keyboard-height read: headless has no IME.
+func _assure_keyboard(edit: LineEdit, probe: Callable = Callable()) -> void:
+	if not probe.is_valid() and not _keyboard_watch_supported():
+		return
+	_kb_watch_id += 1
+	var id := _kb_watch_id
+	for i in range(KB_PROBES):
+		await get_tree().create_timer(KB_PROBE_DELAY).timeout
+		if not _keyboard_watch_alive(id, edit):
+			return
+		if _keyboard_height(probe) > 0:
+			return
+		if i < KB_PROBES - 1:
+			_request_keyboard(edit)
+	# Every request dropped: push the IME through a hide so the next show gets a
+	# fresh animation leash, then ask once more before giving up.
+	_keyboard_resets += 1
+	if _keyboard_watch_supported():
+		DisplayServer.virtual_keyboard_hide()
+	await get_tree().create_timer(KB_RESET_DELAY).timeout
+	if not _keyboard_watch_alive(id, edit):
+		return
+	_request_keyboard(edit)
+	await get_tree().create_timer(KB_PROBE_DELAY).timeout
+	if _keyboard_watch_alive(id, edit) and _keyboard_height(probe) <= 0:
+		_set_status("Keyboard did not open: tap the keyboard icon in the bottom bar, "
+				+ "pick your keyboard again, then tap the text box.", true)
+
+
+## Only Android reports a keyboard height that tracks the IME actually drawn.
+func _keyboard_watch_supported() -> bool:
+	return OS.has_feature("android")
+
+
+func _keyboard_watch_alive(id: int, edit: LineEdit) -> bool:
+	return id == _kb_watch_id and is_instance_valid(edit) \
+			and edit.has_focus() and edit.is_editable()
+
+
+func _keyboard_height(probe: Callable) -> int:
+	if probe.is_valid():
+		return int(probe.call())
+	return DisplayServer.virtual_keyboard_get_height()
+
+
+## The request the LineEdit itself makes on a tap (its show_virtual_keyboard is
+## not exposed to scripts).
+func _request_keyboard(edit: LineEdit) -> void:
+	_keyboard_requests += 1
+	if not _keyboard_watch_supported():
+		return
+	var start := edit.caret_column
+	var end := -1
+	if edit.has_selection():
+		start = edit.get_selection_from_column()
+		end = edit.get_selection_to_column()
+	# LineEdit's VirtualKeyboardType mirrors DisplayServer's value for value.
+	var kb_type := edit.virtual_keyboard_type as DisplayServer.VirtualKeyboardType
+	DisplayServer.virtual_keyboard_show(edit.text, edit.get_global_rect(),
+			kb_type, edit.max_length, start, end)
 
 
 func _open_state_animations(state_item: Dictionary) -> void:
