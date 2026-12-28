@@ -92,6 +92,12 @@ only to Google. **Sign out** forgets the sign-in on this device. To end it at
 Google as well, use your Google account's page for connected apps; that also ends
 the sign-in of other programs that use the same Google Cloud project.
 
+## Stays loaded (v1.3.1)
+
+Pixelorama switches plug-ins off when the app did not close properly, and on
+Android that includes the system ending the app. From v1.3.1 the extension
+takes itself off that list as soon as it has loaded.
+
 ## About AI (transparency)
 
 This extension was **built with AI coding agents**, working under Naz's

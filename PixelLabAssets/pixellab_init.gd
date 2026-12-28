@@ -55,6 +55,13 @@ func _exit_tree() -> void:
 ## untouched; the file is deleted when nothing else is listed. Same
 ## tablet-proven approach as the Touch Shortcuts panel.
 func _clear_own_suspicion() -> void:
+	# Pixelorama keeps the list in memory too and writes ALL of it again
+	# whenever any extension is added or cleared. Erasing only the file would
+	# bring our name back until the next timer tick, so ask Pixelorama itself.
+	var handler := get_parent()
+	if handler != null and handler.has_method("clear_suspicion") \
+			and "PixelLabAssets.pck" in handler.get("damaged_extensions"):
+		handler.clear_suspicion("PixelLabAssets.pck")
 	if not FileAccess.file_exists(MONITOR_PATH):
 		return
 	var f := FileAccess.open(MONITOR_PATH, FileAccess.READ)
